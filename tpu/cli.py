@@ -1,0 +1,278 @@
+"""Command-line interface for running kukkiri on Google Cloud TPU / Colab TPU v6e.
+
+Usage:
+    python -m tpu check
+    python -m tpu download-weights [weights_dir] --model kiyo-ltx-v1.1
+    python -m tpu restore input.mp4 -o restored.mp4 --model kiyo-ltx-v1.1
+    python -m tpu benchmark --model kiyo-ltx-v1.1 --quant w8a16 --frames 97
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import shutil
+import sys
+import time
+from pathlib import Path
+
+from kukkiri.weights import MODELS, default_dir, download, missing, version_of
+from tpu.pipeline import TpuConfig, TpuProgressEvent, restore_video
+from tpu.runtime import configure_xla_cache, detect_tpu, preferred_compute_dtype
+
+
+def _parse_seconds(text: str) -> float:
+    parts = text.strip().split(":")
+    if len(parts) == 1:
+        return float(parts[0])
+    if len(parts) == 2:
+        return int(parts[0]) * 60 + float(parts[1])
+    if len(parts) == 3:
+        return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+    raise argparse.ArgumentTypeError(f"invalid time {text!r}; use seconds, mm:ss, or hh:mm:ss")
+
+
+def _default_output(src: Path, model: str) -> Path:
+    return src.with_name(f"{src.stem}.kukkiri-{model}.mp4")
+
+
+def _cmd_check(args: argparse.Namespace) -> int:
+    info = detect_tpu()
+    cache = configure_xla_cache(args.xla_cache)
+    ffmpeg = shutil.which(args.ffmpeg) or args.ffmpeg
+    ver = version_of(args.model)
+    wdir = Path(args.weights) if args.weights else default_dir(ver)
+    miss = missing(wdir, ver)
+    report = {
+        "device": info.summary,
+        "backend": info.backend,
+        "is_tpu": info.is_tpu,
+        "is_v6e": info.is_v6e,
+        "device_count": info.device_count,
+        "hbm_gb_per_chip": info.hbm_gb_per_chip,
+        "cpu_count": os.cpu_count(),
+        "compute_dtype": str(preferred_compute_dtype(info)),
+        "xla_cache_dir": str(cache),
+        "ffmpeg": ffmpeg,
+        "model": f"kiyo-{ver}",
+        "weights_dir": str(wdir),
+        "weights_missing": miss,
+    }
+    print(json.dumps(report, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_download(args: argparse.Namespace) -> int:
+    ver = version_of(args.model)
+    dest = Path(args.folder) if args.folder else default_dir(ver)
+    download(dest, version=ver, repair=args.repair)
+    return 0
+
+
+def _cmd_benchmark(args: argparse.Namespace) -> int:
+    configure_xla_cache(args.xla_cache)
+    info = detect_tpu()
+    dtype = preferred_compute_dtype(info)
+    ver = version_of(args.model)
+    wdir = Path(args.weights) if args.weights else default_dir(ver)
+    if missing(wdir, ver):
+        download(wdir, version=ver)
+
+    import numpy as np
+
+    print(f"Benchmarking kiyo-{ver} on {info.summary} (dtype={dtype}, quant={args.quant}, frames={args.frames})")
+    if ver.startswith("ltx-"):
+        from tpu.ltx_restorer import JaxLtxRestorer
+
+        t_load = time.time()
+        ltx = JaxLtxRestorer(wdir, version=ver, quant_mode=args.quant, dtype=dtype)
+        load_s = time.time() - t_load
+        clip = np.random.randint(0, 255, (args.frames, 512, 512, 3), dtype=np.uint8)
+
+        t_warm = time.time()
+        _ = ltx.restore_canvas(clip)
+        warm_s = time.time() - t_warm
+
+        times = []
+        for _ in range(args.runs):
+            t1 = time.time()
+            _ = ltx.restore_canvas(clip)
+            times.append(time.time() - t1)
+        avg_s = sum(times) / len(times)
+        vid_s = args.frames / 30.0
+        print(
+            json.dumps(
+                {
+                    "device": info.summary,
+                    "model": f"kiyo-{ver}",
+                    "quant": args.quant,
+                    "frames": args.frames,
+                    "load_s": round(load_s, 2),
+                    "first_compile_s": round(warm_s, 2),
+                    "steady_clip_s": round(avg_s, 2),
+                    "sec_per_frame": round(avg_s / args.frames, 4),
+                    "clip_ratio_1_to_x": round(avg_s / vid_s, 2),
+                },
+                indent=2,
+            )
+        )
+    else:
+        from tpu.basicvsrpp_jax import JaxVideoRestorer
+
+        t_load = time.time()
+        vsr = JaxVideoRestorer(wdir, dtype=dtype)
+        load_s = time.time() - t_load
+        clip = np.random.randint(0, 255, (args.frames, 256, 256, 3), dtype=np.uint8)
+
+        t_warm = time.time()
+        _ = vsr.restore_canvas(clip)
+        warm_s = time.time() - t_warm
+
+        times = []
+        for _ in range(args.runs):
+            t1 = time.time()
+            _ = vsr.restore_canvas(clip)
+            times.append(time.time() - t1)
+        avg_s = sum(times) / len(times)
+        vid_s = args.frames / 30.0
+        print(
+            json.dumps(
+                {
+                    "device": info.summary,
+                    "model": f"kiyo-{ver}",
+                    "frames": args.frames,
+                    "load_s": round(load_s, 2),
+                    "first_compile_s": round(warm_s, 2),
+                    "steady_clip_s": round(avg_s, 2),
+                    "sec_per_frame": round(avg_s / args.frames, 4),
+                    "realtime_speedup": round(vid_s / avg_s, 2),
+                },
+                indent=2,
+            )
+        )
+    return 0
+
+
+def _cmd_restore(args: argparse.Namespace) -> int:
+    src = Path(args.input)
+    if not src.is_file():
+        print(f"error: input file not found: {src}", file=sys.stderr)
+        return 1
+    dst = Path(args.output) if args.output else _default_output(src, args.model)
+
+    cfg = TpuConfig(
+        model=args.model,
+        quant_mode=args.quant,
+        detector_backend=args.detector_backend,
+        ltx_min_size=args.ltx_min_size,
+        ltx_strength=args.ltx_strength,
+        full_frame=args.full_frame,
+        sensitivity=args.sensitivity,
+        threshold=args.threshold,
+        max_pixels=(1920 * 1080) if args.max_1080p else None,
+        max_fps=0.0 if args.keep_fps else None,
+        codec=args.codec,
+        qp=args.qp,
+        encoder_preset=args.encoder_preset,
+        bitrate_mbps=args.bitrate,
+        xla_cache_dir=args.xla_cache,
+        warm=not args.no_warm,
+        start_s=args.start,
+        duration_s=args.duration,
+        ffmpeg=args.ffmpeg,
+        vae_tile_frames=args.vae_tile_frames,
+    )
+
+    def _on_progress(ev: TpuProgressEvent) -> None:
+        eta = f", ETA {ev.eta_s:.0f}s" if ev.eta_s is not None else ""
+        print(f"[{ev.stage}] {ev.pct:5.1f}% ({ev.frames_done}/{ev.frames_total}{eta})", flush=True)
+
+    res = restore_video(
+        src,
+        dst,
+        weights_dir=args.weights,
+        config=cfg,
+        live_dir=args.live,
+        patch=args.patch,
+        progress=_on_progress,
+    )
+    print("\n=== TPU Restore Summary ===")
+    print(json.dumps(res.to_dict(), indent=2, ensure_ascii=False))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="python -m tpu", description="kukkiri TPU/JAX video restoration CLI")
+    p.add_argument("-v", "--verbose", action="store_true", help="Enable debug logging")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    # check
+    pc = sub.add_parser("check", help="Check TPU hardware, XLA cache, FFmpeg, and weights")
+    pc.add_argument("--model", default="kiyo-ltx-v1.1", choices=MODELS)
+    pc.add_argument("--weights", default=None)
+    pc.add_argument("--xla-cache", default=None)
+    pc.add_argument("--ffmpeg", default="ffmpeg")
+    pc.set_defaults(func=_cmd_check)
+
+    # download-weights
+    pd = sub.add_parser("download-weights", help="Download and verify model weights from Hugging Face")
+    pd.add_argument("folder", nargs="?", default=None)
+    pd.add_argument("--model", default="kiyo-ltx-v1.1", choices=MODELS)
+    pd.add_argument("--repair", action="store_true")
+    pd.set_defaults(func=_cmd_download)
+
+    # benchmark
+    pb = sub.add_parser("benchmark", help="Benchmark compiled TPU steady-state throughput")
+    pb.add_argument("--model", default="kiyo-ltx-v1.1", choices=MODELS)
+    pb.add_argument("--weights", default=None)
+    pb.add_argument("--quant", default="w8a16", choices=("w8a16", "w8a8"))
+    pb.add_argument("--frames", type=int, default=97)
+    pb.add_argument("--runs", type=int, default=3)
+    pb.add_argument("--xla-cache", default=None)
+    pb.set_defaults(func=_cmd_benchmark)
+
+    # restore
+    pr = sub.add_parser("restore", help="Restore mosaic-censored video on Google TPU")
+    pr.add_argument("input", help="Input video file")
+    pr.add_argument("-o", "--output", default=None, help="Output video path (.mp4 or .mkv)")
+    pr.add_argument("--model", default="kiyo-ltx-v1.1", choices=MODELS)
+    pr.add_argument("--weights", default=None, help="Weights directory")
+    pr.add_argument("--quant", default="w8a16", choices=("w8a16", "w8a8"), help="LTX INT8 linear mode on TPU")
+    pr.add_argument("--detector-backend", default="auto", choices=("auto", "jax", "ort"))
+    pr.add_argument("--sensitivity", default="normal", choices=("low", "normal", "high"))
+    pr.add_argument("--threshold", type=float, default=None)
+    pr.add_argument("--ltx-strength", type=float, default=1.0)
+    pr.add_argument("--ltx-min-size", type=float, default=0.09, help="Min mosaic height ratio routed to LTX (0=all LTX)")
+    pr.add_argument("--full-frame", action="store_true", help="Redraw entire frame with LTX")
+    pr.add_argument("--max-1080p", action="store_true", help="Downscale videos larger than 1080p")
+    pr.add_argument("--keep-fps", action="store_true", help="Do not decimate >30fps videos to 30fps for LTX")
+    pr.add_argument("--start", type=_parse_seconds, default=None, help="Start time (seconds, mm:ss, or hh:mm:ss)")
+    pr.add_argument("--duration", type=_parse_seconds, default=None, help="Duration to restore")
+    pr.add_argument("--codec", default="h264", choices=("h264", "hevc"))
+    pr.add_argument("--qp", type=int, default=14)
+    pr.add_argument("--encoder-preset", default="veryfast", help="FFmpeg libx264/libx265 preset")
+    pr.add_argument("--bitrate", type=float, default=None, help="Target max bitrate in Mbps")
+    pr.add_argument("--live", default=None, help="Directory for live HLS streaming while restoring")
+    pr.add_argument("--patch", default=None, help="Also write a .kpatch delta file")
+    pr.add_argument("--vae-tile-frames", type=int, default=0, help="Enable temporal VAE tiling above N frames (0=off)")
+    pr.add_argument("--xla-cache", default=None, help="Persistent XLA compilation cache directory")
+    pr.add_argument("--no-warm", action="store_true", help="Skip upfront XLA warmup before decoding")
+    pr.add_argument("--ffmpeg", default="ffmpeg")
+    pr.set_defaults(func=_cmd_restore)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,1087 @@
+"""End-to-end zero-PyTorch video restoration pipeline for Google TPU (v6e / v5e / Colab).
+
+Faithfully integrates the entire kukkiri processing stack around our pure JAX models:
+1. Video probing, optional section cutting (``--start`` / ``--duration``), resolution scaling,
+   frame-rate stride, VFR repeat tracking, and damaged-file repair.
+2. Scene-cut detection (3D color histogram TV distance), RF-DETR mosaic + face detection,
+   ``GappedTracker`` tracking, and face-mosaic protection (never restores faces).
+3. Dual-model routing: large mosaics (>= ``ltx_min_size``) -> TPU LTX-2.5 IC-LoRA with
+   12-frame seam lead conditioning; small mosaics -> TPU BasicVSR++ (kiyo-v4).
+4. Pure NumPy/OpenCV crop extraction, seam crossfading, Gaussian local-mean color matching
+   (eliminates boundary tint shifts), feathered alpha blending, and optional ``--patch`` output.
+5. Streaming FFmpeg encoding + ``LiveMuxer`` audio/subtitle preservation + optional HLS ``--live``.
+6. Full-frame LTX mode (``--full-frame``) and automatic multi-chip TPU sharding when >1 chip is available.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import queue
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from dataclasses import asdict, dataclass, field
+from itertools import accumulate
+from pathlib import Path
+from typing import Callable
+
+import cv2
+import numpy as np
+
+from kukkiri.constants import RESTORE_CROP_SIZE
+from kukkiri.errors import FFmpegError, SourceTruncated
+from kukkiri.geometry import (
+    CLIP,
+    LEAD,
+    SEAM,
+    ClipCanvas,
+    blend_mask,
+    build_clip_canvas,
+    clip_window,
+    keep_lead,
+    looks_mosaic,
+    mosaic_block,
+    seam_weights,
+)
+from kukkiri.tracker import FACE_LABEL, GappedTracker, Track, is_face_track
+from kukkiri.video_io import frame_repeats, probe
+from kukkiri.weights import is_ltx
+from tpu.basicvsrpp_jax import JaxVideoRestorer
+from tpu.detector_jax import DetectorBackend, JaxMosaicDetector
+from tpu.ltx_restorer import JaxLtxRestorer
+from tpu.ops import QuantMode
+from tpu.runtime import (
+    DEFAULT_LTX_FRAME_BUCKETS,
+    DEFAULT_VSR_FRAME_BUCKETS,
+    configure_xla_cache,
+    detect_tpu,
+    preferred_compute_dtype,
+)
+from tpu.video_io import (
+    LiveMuxer,
+    TpuFrameStore,
+    TpuVideoWriter,
+    fit_codec,
+    fragment_idr_period,
+    output_size,
+    prepare_section,
+    repair_source_sw,
+    stream_rate,
+    subtitle_source,
+)
+from tpu.weights import detector_onnx_path, ensure_weights
+
+logger = logging.getLogger(__name__)
+
+MOSAIC_LABEL = 0
+CANVAS_SIZE = RESTORE_CROP_SIZE
+MATCH_MEAN_CAP = 5.0
+MATCH_MEAN_BLOCKS = 5.0
+HEVC_BITRATE_SHARE = 0.65
+SENSITIVITY_SCALES = {"low": 1.3, "normal": 1.0, "high": 0.7}
+
+
+@dataclass(frozen=True)
+class TpuConfig:
+    model: str = "kiyo-ltx-v1.1"
+    quant_mode: QuantMode = "w8a16"
+    detector_backend: DetectorBackend = "auto"
+    ltx_min_size: float = 0.09
+    ltx_strength: float = 1.0
+    full_frame: bool = False
+    sensitivity: str = "normal"
+    threshold: float | None = None
+    max_pixels: int | None = None  # set to 1920 * 1080 for --max-1080p
+    max_fps: float | None = None
+    gap: int = 6
+    min_length: int = 2
+    cut_tv: float = 0.3
+    codec: str = "h264"
+    qp: int = 14
+    encoder_preset: str = "veryfast"
+    bitrate_factor: float = 1.0
+    min_bitrate: int = 2_000_000
+    max_bitrate: int = 50_000_000
+    bitrate_mbps: float | None = None
+    detect_batch: int = 32
+    vsr_batch: int = 4
+    frame_budget_gb: float = 4.0
+    ltx_buckets: tuple[int, ...] = DEFAULT_LTX_FRAME_BUCKETS
+    vsr_buckets: tuple[int, ...] = DEFAULT_VSR_FRAME_BUCKETS
+    vae_tile_frames: int = 0
+    xla_cache_dir: str | None = None
+    warm: bool = True
+    start_s: float | None = None
+    duration_s: float | None = None
+    ffmpeg: str = "ffmpeg"
+
+
+@dataclass
+class TpuProgressEvent:
+    pct: float
+    stage: str
+    frames_done: int = 0
+    frames_total: int = 0
+    eta_s: float | None = None
+
+
+@dataclass
+class TpuRestoreResult:
+    output: str
+    model: str
+    device: str
+    duration_s: float
+    frames: int
+    frames_touched: int
+    n_tracks: int
+    n_clips: int
+    remaster_s: float
+    total_s: float
+    width: int
+    height: int
+    fps: float
+    output_bytes: int
+    realtime_ratio: float
+    face_tracks: list[tuple[int, int]] = field(default_factory=list)
+    patch: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ---------------------------------------------------------------------------
+# Pure NumPy / OpenCV Canvas, Seam Lead, Local-Mean Color Match & Blending
+# ---------------------------------------------------------------------------
+
+
+def _cut_flags_np(batch: list[np.ndarray], prev_hist: np.ndarray | None, cut_tv: float) -> tuple[list[bool], np.ndarray]:
+    """Exact NumPy/OpenCV equivalent of ``kukkiri.remaster._cut_flags``."""
+    hists = np.empty((len(batch), 512), dtype=np.float32)
+    for i, f in enumerate(batch):
+        small = cv2.resize(f, (64, 36), interpolation=cv2.INTER_AREA)
+        q = np.clip(small.astype(np.int32) // 32, 0, 7)
+        idx = (q[..., 0] * 64 + q[..., 1] * 8 + q[..., 2]).reshape(-1)
+        h = np.bincount(idx, minlength=512).astype(np.float32)
+        hists[i] = h / float(idx.size)
+    prevs = np.concatenate([hists[:1] if prev_hist is None else prev_hist[None], hists[:-1]], axis=0)
+    tv = 0.5 * np.abs(hists - prevs).sum(axis=1)
+    return (tv > cut_tv).tolist(), hists[-1]
+
+
+def _fit_rect(rect: tuple[int, int, int, int], s: float, size: int) -> tuple[tuple[int, int], tuple[int, int]]:
+    x0, y0, x1, y1 = rect
+    th = min(size, max(1, int(round((y1 - y0) * s))))
+    tw = min(size, max(1, int(round((x1 - x0) * s))))
+    return (th, tw), ((size - th) // 2, (size - tw) // 2)
+
+
+def build_fixed_canvas_np(track: Track, frames_idx: list[int], frames, size: int) -> ClipCanvas:
+    """Zero-PyTorch equivalent of ``kukkiri.geometry.build_fixed_canvas_gpu``."""
+    hw = getattr(frames, "hw", None) or tuple(frames[frames_idx[0]].shape[:2])
+    rect = clip_window(track, frames_idx, hw)
+    x0, y0, x1, y1 = rect
+    s = size / max(x1 - x0, y1 - y0)
+    (th, tw), (top, left) = _fit_rect(rect, s, size)
+    interp = cv2.INTER_AREA if s < 1.0 else cv2.INTER_CUBIC
+    crops = []
+    for i in frames_idx:
+        crop = cv2.resize(frames[i][y0:y1, x0:x1], (tw, th), interpolation=interp)
+        padded = cv2.copyMakeBorder(crop, top, size - th - top, left, size - tw - left, cv2.BORDER_REPLICATE)
+        crops.append(padded)
+    n = len(frames_idx)
+    return ClipCanvas(list(frames_idx), [rect] * n, (s, s), [(th, tw)] * n, [(top, left)] * n, np.stack(crops))
+
+
+def lead_canvas_np(prev: dict, cc: ClipCanvas, frames, size: int) -> np.ndarray | None:
+    """Zero-PyTorch equivalent of ``kukkiri.geometry.lead_canvas`` for LTX temporal continuity."""
+    idx = cc.frames[:LEAD]
+    if len(idx) < LEAD or any(i not in prev for i in idx):
+        return None
+    s = cc.scale_hw[0]
+    interp_canvas = cv2.INTER_AREA if s < 1.0 else cv2.INTER_CUBIC
+    out = []
+    for i, (nx0, ny0, nx1, ny1) in zip(idx, cc.rects):
+        (x0, y0, x1, y1), (top, left), (th, tw), r = prev[i]
+        win = frames[i][ny0:ny1, nx0:nx1].copy()
+        ax0, ay0, ax1, ay1 = max(x0, nx0), max(y0, ny0), min(x1, nx1), min(y1, ny1)
+        if ax1 > ax0 and ay1 > ay0:
+            crop = r[top : top + th, left : left + tw]
+            interp = cv2.INTER_CUBIC if (x1 - x0) > tw else cv2.INTER_AREA
+            crop = cv2.resize(crop, (x1 - x0, y1 - y0), interpolation=interp)
+            win[ay0 - ny0 : ay1 - ny0, ax0 - nx0 : ax1 - nx0] = crop[ay0 - y0 : ay1 - y0, ax0 - x0 : ax1 - x0]
+        (cth, ctw), (ctop, cleft) = _fit_rect((0, 0, nx1 - nx0, ny1 - ny0), s, size)
+        resized = cv2.resize(win, (ctw, cth), interpolation=interp_canvas)
+        padded = cv2.copyMakeBorder(resized, ctop, size - cth - ctop, cleft, size - ctw - cleft, cv2.BORDER_REPLICATE)
+        out.append(padded)
+    return np.stack(out)
+
+
+def _crop_part_np(canvas: np.ndarray, pads: tuple[int, int], sizes: tuple[int, int], rect: tuple[int, int, int, int]) -> np.ndarray:
+    top, left = pads
+    th, tw = sizes
+    x0, y0, x1, y1 = rect
+    crop = canvas[top : top + th, left : left + tw].astype(np.float32)
+    interp = cv2.INTER_CUBIC if (x1 - x0) > crop.shape[1] else cv2.INTER_AREA
+    return cv2.resize(crop, (x1 - x0, y1 - y0), interpolation=interp)
+
+
+def _sum_crops_np(parts: list) -> tuple[np.ndarray, np.ndarray | float, tuple[int, int, int, int]]:
+    s = tot = old = None
+    for w, canvas, pads, sizes, rect in parts:
+        crop = _crop_part_np(canvas, pads, sizes, rect)
+        if s is None:
+            s, tot, old = w * crop, w, rect
+            continue
+        if old == rect:
+            s = s + w * crop
+            tot = tot + w
+            continue
+        u = (min(old[0], rect[0]), min(old[1], rect[1]), max(old[2], rect[2]), max(old[3], rect[3]))
+        s2 = np.zeros((u[3] - u[1], u[2] - u[0], 3), dtype=np.float32)
+        t2 = np.zeros((u[3] - u[1], u[2] - u[0], 1), dtype=np.float32)
+        for r, add, wt in ((old, s, tot), (rect, w * crop, w)):
+            ys, xs = slice(r[1] - u[1], r[3] - u[1]), slice(r[0] - u[0], r[2] - u[0])
+            s2[ys, xs] += add
+            t2[ys, xs] += wt
+        s, tot, old = s2, t2, u
+    return s, tot, old
+
+
+def _match_local_mean_np(crop: np.ndarray, region: np.ndarray, valid: np.ndarray | None, sigma: float) -> np.ndarray:
+    """Pure OpenCV/NumPy equivalent of ``kukkiri.streaming._match_local_mean``."""
+    h, w = crop.shape[:2]
+    step = max(1, int(round(sigma / 4.0)))
+    sh, sw = max(1, -(-h // step)), max(1, -(-w // step))
+    wgt = np.ones((h, w, 1), dtype=np.float32) if valid is None else valid.astype(np.float32)
+    diff = cv2.resize((crop - region) * wgt, (sw, sh), interpolation=cv2.INTER_AREA)
+    den = cv2.resize(wgt, (sw, sh), interpolation=cv2.INTER_AREA)
+    if den.ndim == 2:
+        den = den[..., None]
+    sig_s = max(0.1, sigma / step)
+    ksize = max(1, int(3 * sig_s + 0.5)) * 2 + 1
+    g_diff = cv2.GaussianBlur(diff, (ksize, ksize), sig_s, borderType=cv2.BORDER_REPLICATE)
+    g_den = cv2.GaussianBlur(den, (ksize, ksize), sig_s, borderType=cv2.BORDER_REPLICATE)
+    if g_den.ndim == 2:
+        g_den = g_den[..., None]
+    field = np.clip(g_diff / np.maximum(g_den, 1e-3), -MATCH_MEAN_CAP, MATCH_MEAN_CAP)
+    field_up = cv2.resize(field, (w, h), interpolation=cv2.INTER_LINEAR)
+    return crop - field_up
+
+
+def _blend_frame_np(
+    fi: int,
+    tracks: list[Track],
+    acc: dict,
+    frame: np.ndarray,
+    frame_hw: tuple[int, int],
+    layer: dict | None = None,
+) -> bool:
+    touched = False
+    block = mosaic_block(frame_hw[0])
+    try:
+        mm_blocks = max(0.0, float(os.environ.get("KUKKIRI_MATCH_MEAN", MATCH_MEAN_BLOCKS)))
+    except ValueError:
+        mm_blocks = MATCH_MEAN_BLOCKS
+    sigma = mm_blocks * block
+    cover = None
+    any_fade = any(fi in t.fade for t in tracks)
+
+    for tr in tracks:
+        key = (tr.track_id, fi)
+        if key not in acc:
+            continue
+        s, tot, rect = _sum_crops_np(acc.pop(key))
+        x0, y0, x1, y1 = rect
+        fix = fi in tr.ltx_frames
+        m = blend_mask(tr.masks.get(fi), rect, frame_hw)  # (rh, rw, 1) float32
+        valid = None
+        if isinstance(tot, np.ndarray):
+            crop = s / np.maximum(tot, 1e-6)
+            valid = tot > 0
+            m = m * valid.astype(np.float32)
+        else:
+            crop = s / max(tot, 1e-6)
+        w = tr.fade.get(fi)
+        if w is not None:
+            c = cover[y0:y1, x0:x1] if cover is not None else np.zeros_like(m)
+            m = m * (w + (1.0 - w) * (1.0 - c))
+        elif any_fade:
+            if cover is None:
+                cover = np.zeros((*frame_hw, 1), dtype=np.float32)
+            cover[y0:y1, x0:x1] = np.maximum(cover[y0:y1, x0:x1], m)
+
+        region = frame[y0:y1, x0:x1].astype(np.float32)
+        if fix and sigma > 0:
+            crop = _match_local_mean_np(crop, region, valid, sigma)
+        if layer is not None:
+            if not layer:
+                layer["color"] = np.zeros((3, *frame_hw), dtype=np.float32)
+                layer["alpha"] = np.zeros((1, *frame_hw), dtype=np.float32)
+            m_chw = m.transpose(2, 0, 1)
+            c_chw = crop.transpose(2, 0, 1)
+            layer["color"][:, y0:y1, x0:x1] = layer["color"][:, y0:y1, x0:x1] * (1.0 - m_chw) + c_chw * m_chw
+            layer["alpha"][:, y0:y1, x0:x1] = layer["alpha"][:, y0:y1, x0:x1] * (1.0 - m_chw) + m_chw
+        blended = np.clip(np.round(region * (1.0 - m) + crop * m), 0, 255).astype(np.uint8)
+        frame[y0:y1, x0:x1] = blended
+        touched = True
+    return touched
+
+
+# ---------------------------------------------------------------------------
+# Streaming Job Coordinator (Pure Python, Zero PyTorch)
+# ---------------------------------------------------------------------------
+
+
+class _SpanEmitter:
+    def __init__(self, clip: int = CLIP, seam: int = SEAM, min_length: int = 1):
+        self.clip, self.seam, self.min_length = clip, seam, min_length
+        self._next: dict[int, int] = {}
+
+    def next_start(self, tr: Track) -> int:
+        return self._next.get(tr.track_id, tr.start)
+
+    def poll(self, tr: Track, confirmed: int) -> list[tuple]:
+        jobs = []
+        if confirmed - tr.start + 1 < self.min_length:
+            return jobs
+        while True:
+            s = self.next_start(tr)
+            e = s + self.clip - 1
+            if confirmed <= e:
+                return jobs
+            sp = list(range(s, e + 1))
+            jobs.append((e, tr, sp, seam_weights(sp, tr.track_id in self._next, True, self.seam)))
+            self._next[tr.track_id] = e + 1 - self.seam
+
+    def close(self, tr: Track) -> list[tuple]:
+        s = self.next_start(tr)
+        has_parent = tr.track_id in self._next
+        self._next.pop(tr.track_id, None)
+        e = min(s + self.clip - 1, tr.end)
+        sp = list(range(s, e + 1))
+        return [(e, tr, sp, seam_weights(sp, has_parent, False, self.seam))]
+
+
+class _JobSource:
+    def __init__(self, n_frames: int, maxsize: int = 256):
+        self.q: queue.Queue = queue.Queue(maxsize)
+        self.lock = threading.Lock()
+        self.pending = np.zeros(n_frames, np.int32)
+        self.by_frame: dict[int, list[Track]] = {}
+        self.frontier = 0
+        self.n_jobs = 0
+        self.aborted = False
+
+    def put(self, job: tuple) -> None:
+        _, tr, sp, _ = job
+        with self.lock:
+            for fi in sp:
+                if fi < len(self.pending):
+                    self.pending[fi] += 1
+                    lst = self.by_frame.setdefault(fi, [])
+                    if tr not in lst:
+                        lst.append(tr)
+        self.n_jobs += 1
+        while not self.aborted:
+            try:
+                self.q.put(job, timeout=0.5)
+                return
+            except queue.Full:
+                pass
+        raise RuntimeError("TPU restore stopped")
+
+    def advance(self, frontier: int) -> None:
+        self.frontier = max(self.frontier, frontier)
+
+    def close(self, n_frames: int) -> None:
+        self.frontier = n_frames
+        while not self.aborted:
+            try:
+                self.q.put(None, timeout=0.5)
+                return
+            except queue.Full:
+                pass
+
+    def abort(self) -> None:
+        self.aborted = True
+
+
+def _routes_to_ltx(tr: Track, sp: list[int], min_size: float, frame_h: int) -> bool:
+    if min_size <= 0.0:
+        return True
+    sides = [max(b[2] - b[0], b[3] - b[1]) for b in (tr.boxes.get(i) for i in sp) if b is not None]
+    return bool(sides) and max(sides) >= min_size * frame_h
+
+
+def _full_frame_restore_tpu(frames: TpuFrameStore, ltx: JaxLtxRestorer, sink) -> int:
+    """Zero-PyTorch equivalent of ``kukkiri.full_frame.restore``."""
+    held: list[np.ndarray] = []
+    tail: np.ndarray | None = None
+    lead: np.ndarray | None = None
+    start = 0
+
+    def _run_clip(clip_arr: np.ndarray, lead_arr: np.ndarray | None) -> np.ndarray:
+        h, w = clip_arr.shape[1:3]
+        ph, pw = (-h) % 32, (-w) % 32
+        x = np.pad(clip_arr, ((0, 0), (0, ph), (0, pw), (0, 0)), mode="edge") if (ph or pw) else clip_arr
+        ld = (
+            np.pad(lead_arr, ((0, 0), (0, ph), (0, pw), (0, 0)), mode="edge")
+            if (lead_arr is not None and (ph or pw))
+            else lead_arr
+        )
+        out = ltx.restore_canvas(x, ld)
+        return out[:, :h, :w].astype(np.float32)
+
+    def emit(clip: list[np.ndarray], last: bool) -> list[np.ndarray]:
+        nonlocal tail, lead, start
+        sp = list(range(len(clip)))
+        w = seam_weights(sp, tail is not None, not last)
+        y = _run_clip(np.stack(clip, axis=0), lead)
+        n = len(clip) if last else len(clip) - SEAM
+        lead = None if last else np.clip(y[n : n + LEAD] + 0.5, 0, 255).astype(np.uint8)
+        wts = np.array([w[i] for i in sp], dtype=np.float32)[:, None, None, None]
+        y = y * wts
+        if tail is not None:
+            y[:SEAM] += tail
+        tail = None if last else y[n:].copy()
+        done = np.clip(y[:n] + 0.5, 0, 255).astype(np.uint8)
+        for i in range(n):
+            sink(start + i, done[i])
+            frames.release(start + i)
+        start += n
+        return clip[n:]
+
+    for batch in frames.iter_batches():
+        held += batch
+        while len(held) > CLIP:
+            rest = held[CLIP:]
+            held = emit(held[:CLIP], False) + rest
+    if held:
+        emit(held, True)
+    return start
+
+
+# ---------------------------------------------------------------------------
+# Main Public Entrypoint
+# ---------------------------------------------------------------------------
+
+
+def restore_video(
+    src: str | Path,
+    dst: str | Path,
+    weights_dir: str | Path | None = None,
+    *,
+    config: TpuConfig = TpuConfig(),
+    live_dir: str | Path | None = None,
+    patch: str | Path | None = None,
+    progress: Callable[[TpuProgressEvent], None] | None = None,
+    detector: JaxMosaicDetector | None = None,
+    restorer: JaxVideoRestorer | None = None,
+    ltx_restorer: JaxLtxRestorer | None = None,
+) -> TpuRestoreResult:
+    """Restore a video end-to-end on Google TPU with full transcoding, muxing, and subtitle support."""
+    t0 = time.time()
+    configure_xla_cache(config.xla_cache_dir)
+    dev_info = detect_tpu()
+    dtype = preferred_compute_dtype(dev_info)
+    logger.info("TPU pipeline starting on %s (dtype=%s, model=%s)", dev_info.summary, dtype, config.model)
+
+    wdir, version = ensure_weights(Path(weights_dir) if weights_dir else None, config.model)
+    use_ltx = is_ltx(version)
+
+    src_path = Path(src)
+    dst_path = Path(dst)
+    work = Path(tempfile.mkdtemp(prefix="kukkiri_tpu_"))
+
+    try:
+        try:
+            return _restore_once(
+                src_path,
+                dst_path,
+                wdir,
+                version,
+                use_ltx,
+                work,
+                config=config,
+                dev_info=dev_info,
+                dtype=dtype,
+                live_dir=Path(live_dir) if live_dir else None,
+                patch=Path(patch) if patch else None,
+                progress=progress,
+                detector=detector,
+                restorer=restorer,
+                ltx_restorer=ltx_restorer,
+                t0=t0,
+            )
+        except SourceTruncated as e:
+            logger.warning("%s: repairing damaged source via FFmpeg and retrying", e)
+            repaired = repair_source_sw(src_path, work, ffmpeg=config.ffmpeg)
+            return _restore_once(
+                repaired,
+                dst_path,
+                wdir,
+                version,
+                use_ltx,
+                work,
+                config=config,
+                dev_info=dev_info,
+                dtype=dtype,
+                live_dir=Path(live_dir) if live_dir else None,
+                patch=None,
+                progress=progress,
+                detector=detector,
+                restorer=restorer,
+                ltx_restorer=ltx_restorer,
+                t0=t0,
+                original_src=src_path,
+            )
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _restore_once(
+    src_path: Path,
+    dst_path: Path,
+    wdir: Path,
+    version: str,
+    use_ltx: bool,
+    work: Path,
+    *,
+    config: TpuConfig,
+    dev_info,
+    dtype,
+    live_dir: Path | None,
+    patch: Path | None,
+    progress: Callable[[TpuProgressEvent], None] | None,
+    detector: JaxMosaicDetector | None,
+    restorer: JaxVideoRestorer | None,
+    ltx_restorer: JaxLtxRestorer | None,
+    t0: float,
+    original_src: Path | None = None,
+) -> TpuRestoreResult:
+    active_src, is_section = prepare_section(
+        src_path, work, start=config.start_s, duration=config.duration_s, ffmpeg=config.ffmpeg
+    )
+    info = probe(active_src)
+    orig_bitrate = int(probe(original_src or src_path).get("bit_rate") or 0)
+    fps, stride = stream_rate(info, ltx=use_ltx, max_fps=config.max_fps, name=active_src.name, video=active_src)
+    n_frames_raw = int(info.get("nb_frames") or 0)
+    height = int(info.get("height") or 0)
+    width = int(info.get("width") or 0)
+
+    sens_scale = SENSITIVITY_SCALES.get(config.sensitivity, 1.0)
+    threshold = config.threshold
+    if threshold is None:
+        threshold = round((0.2 if 0 < height < 720 else 0.35) * sens_scale, 3)
+
+    codec, codec_fitted = fit_codec(active_src, config.codec, height, width, config.max_pixels)
+    scale_to = output_size(height, width, config.max_pixels)
+    subs = subtitle_source(active_src, dst_path, section=is_section)
+
+    if progress:
+        progress(TpuProgressEvent(0.0, "loading_models", 0, n_frames_raw))
+
+    # Build/reuse JAX models (all resident in TPU HBM!)
+    if config.full_frame:
+        if not use_ltx:
+            raise ValueError("--full-frame requires a kiyo-ltx model (e.g. kiyo-ltx-v1.1)")
+        ltx = ltx_restorer or JaxLtxRestorer(
+            wdir,
+            version=version,
+            strength=config.ltx_strength,
+            quant_mode=config.quant_mode,
+            buckets=(),  # full-frame uses video dimensions directly
+            dtype=dtype,
+            vae_tile_frames=config.vae_tile_frames or 40,
+        )
+        det = None
+        vsr = None
+    else:
+        det = detector or JaxMosaicDetector(
+            detector_onnx_path(wdir, version),
+            threshold=threshold,
+            backend=config.detector_backend,
+            dtype=dtype,
+        )
+        ltx = ltx_restorer
+        if use_ltx and ltx is None:
+            ltx = JaxLtxRestorer(
+                wdir,
+                version=version,
+                strength=config.ltx_strength,
+                quant_mode=config.quant_mode,
+                buckets=config.ltx_buckets,
+                dtype=dtype,
+                vae_tile_frames=config.vae_tile_frames,
+            )
+            if config.warm:
+                ltx.warm(CLIP)
+        # Load BasicVSR++ unless ltx_min_size == 0 (all mosaics forced to LTX)
+        vsr = restorer
+        if vsr is None and (not use_ltx or config.ltx_min_size > 0.0):
+            vsr = JaxVideoRestorer(
+                wdir,
+                dtype=dtype,
+                buckets=config.vsr_buckets,
+                ltx=ltx,
+                ltx_min_size=config.ltx_min_size,
+            )
+            if config.warm:
+                vsr.warm(CANVAS_SIZE, CLIP)
+
+    if stride > 1:
+        logger.info("%.3f fps source: restoring 1 frame in %d (%.3f fps out)", fps, stride, fps / stride)
+        fps = fps / stride
+        n_frames_raw = -(-n_frames_raw // stride)
+
+    window = max(CLIP, config.min_length - 1) + config.gap + 32
+    frames = TpuFrameStore(
+        active_src,
+        batch=config.detect_batch,
+        scale_to=scale_to,
+        budget_bytes=int(config.frame_budget_gb * (1 << 30)),
+        min_window=window,
+        stride=stride,
+        ffmpeg=config.ffmpeg,
+    )
+    n_frames = n_frames_raw or len(frames)
+
+    try:
+        repeats = frame_repeats(active_src, fps, int(info.get("nb_frames") or 0), float(info.get("duration") or 0.0), stride)
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        repeats = None
+    n_out = sum(repeats) if repeats else n_frames
+
+    # Bitrate budgeting (exact match to kukkiri.remaster)
+    src_bitrate = orig_bitrate
+    if src_bitrate and scale_to:
+        src_bitrate = int(src_bitrate * (scale_to[0] * scale_to[1]) / max(height * width, 1))
+    floor = config.min_bitrate * frames.hw[0] * frames.hw[1] / (1920 * 1080)
+    cap = int(min(max(config.bitrate_factor * src_bitrate, floor), config.max_bitrate)) if src_bitrate else None
+    if cap and codec == "hevc" and not codec_fitted:
+        cap = int(cap * HEVC_BITRATE_SHARE)
+    if config.bitrate_mbps:
+        cap = int(config.bitrate_mbps * 1e6)
+
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    mux = LiveMuxer(
+        active_src,
+        dst_path,
+        fps,
+        n_out / max(fps, 1e-3),
+        live_dir=live_dir,
+        ffmpeg=config.ffmpeg,
+        sar=info.get("sar"),
+        size=(frames.hw[1], frames.hw[0]),
+        rotation=info.get("rotation", 0),
+        codec=codec,
+        subtitles=subs,
+    )
+    idr_period = mux.idr_period(fps) if live_dir else fragment_idr_period(fps)
+    writer = TpuVideoWriter(
+        frames.hw[1],
+        frames.hw[0],
+        fps,
+        config.qp,
+        mux.stdin,
+        max_bitrate=cap,
+        idr_period=idr_period,
+        ffmpeg=config.ffmpeg,
+        codec=codec,
+        preset=config.encoder_preset,
+    )
+
+    patcher = None
+    if patch and not is_section and not scale_to and not config.full_frame:
+        from kukkiri import __version__
+        from kukkiri.patch import FFMPEG_READER, PatchWriter, identity, pack_repeats
+
+        patcher = PatchWriter(
+            patch,
+            frames.hw[1],
+            frames.hw[0],
+            fps,
+            {
+                "kukkiri": f"{__version__}-tpu",
+                "model": f"kiyo-{version}",
+                "source": identity(active_src),
+                "fps": fps,
+                "stride": stride,
+                "repeats": pack_repeats(repeats),
+                "sensitivity": config.sensitivity,
+                "ltx_strength": config.ltx_strength if use_ltx else None,
+                "ltx_min_size": config.ltx_min_size if use_ltx else None,
+                "reader": FFMPEG_READER,
+            },
+            ffmpeg=config.ffmpeg,
+        )
+
+    t_remaster = time.time()
+    done = 0
+    first_t = [0.0]
+    last_log = [0.0]
+
+    def sink(fi: int, frame_bgr: np.ndarray) -> None:
+        nonlocal done
+        rep = repeats[fi] if repeats and fi < len(repeats) else 1
+        for _ in range(rep):
+            writer.write(frame_bgr)
+        done += 1
+        now = time.time()
+        if done == 1:
+            first_t[0] = now
+        if progress and n_frames and (now - last_log[0] > 2.0 or done == n_frames):
+            last_log[0] = now
+            eta = None
+            if done > 16:
+                rate = (done - 1) / max(now - first_t[0], 1e-3)
+                eta = max(0.0, n_frames - done) / rate
+            progress(TpuProgressEvent(100.0 * done / max(n_frames, 1), "remaster", done, n_frames, eta))
+
+    def layer_sink(fi: int, layer: dict) -> None:
+        if patcher is None:
+            return
+        rep = repeats[fi] if repeats and fi < len(repeats) else 1
+        patcher.write(layer, rep)
+
+    pstats: dict = {"n_frames": 0, "n_detections": 0, "n_tracks": 0, "tracks": [], "face_tracks": []}
+    source: _JobSource | None = None
+    producer: threading.Thread | None = None
+
+    try:
+        if config.full_frame:
+            pstats["n_frames"] = _full_frame_restore_tpu(frames, ltx, sink)
+            touched = set(range(pstats["n_frames"]))
+        else:
+            source = _JobSource(max(len(frames), n_frames, 1), maxsize=256)
+
+            def _produce() -> None:
+                bq: queue.Queue = queue.Queue(maxsize=4)
+
+                def _feed():
+                    try:
+                        for b in frames.iter_batches():
+                            bq.put(b)
+                    except BaseException as e:
+                        pstats.setdefault("error", e)
+                    finally:
+                        bq.put(None)
+
+                feeder = threading.Thread(target=_feed, daemon=True)
+                feeder.start()
+                fi = 0
+                prev_hist = None
+                tk = GappedTracker(max_gap=config.gap, min_length=config.min_length)
+                em = _SpanEmitter(min_length=config.min_length)
+                is_face: dict[int, bool] = {}
+                begun: set[int] = set()
+                recent: dict[int, np.ndarray] = {}
+                tk.mosaic_at = lambda f_idx, cells: looks_mosaic(recent.get(f_idx), cells)
+
+                def _face(tr: Track) -> bool:
+                    if tr.track_id not in is_face:
+                        is_face[tr.track_id] = is_face_track(tr)
+                    return is_face[tr.track_id]
+
+                def _begin(tr: Track) -> None:
+                    if tr.track_id in begun:
+                        return
+                    begun.add(tr.track_id)
+                    p = tr.split_from
+                    if p is not None and not _face(tr) and not is_face.get(p.track_id, is_face_track(p)):
+                        tk.hand_in(tr, SEAM)
+                    tr.split_from = None
+
+                def _close(tracks_list):
+                    for tr in tracks_list:
+                        _begin(tr)
+                        begun.discard(tr.track_id)
+                        verdict = _face(tr)
+                        ab = tr.absorbed_by
+                        if ab is not None and not verdict and not is_face.get(ab.track_id, is_face_track(ab)):
+                            tk.hand_over(tr, SEAM)
+                        tr.absorbed_by = None
+                        is_face.pop(tr.track_id, None)
+                        if verdict:
+                            pstats["face_tracks"].append((tr.start, tr.end))
+                            continue
+                        pstats["n_tracks"] += 1
+                        pstats["tracks"].append((tr.start, tr.end))
+                        for job in em.close(tr):
+                            source.put(job)
+
+                try:
+                    while True:
+                        batch = bq.get()
+                        if batch is None:
+                            break
+                        if fi + len(batch) > len(source.pending):
+                            # Grow pending buffer if ffprobe underestimated frame count
+                            extra = fi + len(batch) - len(source.pending) + 256
+                            with source.lock:
+                                source.pending = np.concatenate([source.pending, np.zeros(extra, np.int32)])
+                        cuts, prev_hist = _cut_flags_np(batch, prev_hist, config.cut_tv)
+                        per_frame = det.detect_frames(batch, batch_size=config.detect_batch)
+                        for frame, cut, dets in zip(batch, cuts, per_frame):
+                            dets = [d for d in dets if d.label in (MOSAIC_LABEL, FACE_LABEL)]
+                            if cut and fi > 0:
+                                _close(tk.finish())
+                            pstats["n_detections"] += len(dets)
+                            recent[fi] = frame
+                            recent.pop(fi - 2, None)
+                            _close(tk.push(fi, dets))
+                            for tr in tk.active:
+                                for job in em.poll(tr, tk.confirmed[tr.track_id]):
+                                    _begin(tr)
+                                    if not _face(tr):
+                                        source.put(job)
+                            source.advance(min([em.next_start(tr) for tr in tk.active] + [fi + 1]))
+                            fi += 1
+                    _close(tk.finish())
+                except BaseException as e:
+                    pstats.setdefault("error", e)
+                    frames.stop()
+                finally:
+                    pstats["n_frames"] = fi
+                    while feeder.is_alive():
+                        try:
+                            bq.get(timeout=0.5)
+                        except queue.Empty:
+                            pass
+                    feeder.join()
+                    source.close(fi)
+
+            producer = threading.Thread(target=_produce, daemon=True)
+            producer.start()
+
+            touched = _consume_stream_tpu(
+                source,
+                frames,
+                vsr,
+                ltx,
+                sink,
+                ltx_min_size=config.ltx_min_size,
+                vsr_batch=config.vsr_batch,
+                max_ahead=max(window, frames.max_window // 2),
+                layer_sink=layer_sink if patcher else None,
+            )
+            producer.join()
+
+        if "error" in pstats:
+            raise pstats["error"]
+        writer.close()
+    except BaseException:
+        frames.stop()
+        if source is not None:
+            source.abort()
+        if producer is not None:
+            producer.join(timeout=30)
+        writer.abort()
+        if patcher is not None:
+            patcher.abort()
+        mux.kill()
+        raise
+
+    remaster_s = time.time() - t_remaster
+    if progress:
+        progress(TpuProgressEvent(99.0, "remux", done, n_frames, 2.0))
+    mux.close()
+
+    patch_written = ""
+    if patcher is not None:
+        patcher.close()
+        patch_written = str(patcher.path)
+
+    if progress:
+        progress(TpuProgressEvent(100.0, "done", done, n_frames, 0.0))
+
+    n_actual = pstats["n_frames"]
+    vid_dur = float(info.get("duration") or (n_actual / max(fps, 1e-3)))
+    total_s = time.time() - t0
+    faces = pstats["face_tracks"]
+    if repeats and faces:
+        off = list(accumulate(repeats, initial=0))
+        faces = [(off[min(s, len(repeats))], off[min(e, len(repeats))]) for s, e in faces]
+
+    return TpuRestoreResult(
+        output=str(dst_path),
+        model=f"kiyo-{version}",
+        device=dev_info.summary,
+        duration_s=round(vid_dur, 2),
+        frames=n_actual,
+        frames_touched=len(touched),
+        n_tracks=int(pstats["n_tracks"]),
+        n_clips=source.n_jobs if source else 0,
+        remaster_s=round(remaster_s, 2),
+        total_s=round(total_s, 2),
+        width=frames.hw[1],
+        height=frames.hw[0],
+        fps=round(fps, 3),
+        output_bytes=dst_path.stat().st_size,
+        realtime_ratio=round(vid_dur / max(remaster_s, 1e-3), 3),
+        face_tracks=faces,
+        patch=patch_written,
+    )
+
+
+def _consume_stream_tpu(
+    source: _JobSource,
+    frames: TpuFrameStore,
+    vsr: JaxVideoRestorer | None,
+    ltx: JaxLtxRestorer | None,
+    sink,
+    *,
+    ltx_min_size: float,
+    vsr_batch: int,
+    max_ahead: int,
+    layer_sink=None,
+) -> set[int]:
+    """Consume mosaic restoration jobs on TPU while overlapping blending & FFmpeg encoding."""
+    frame_hw = frames.hw
+    acc: dict = {}
+    touched: set[int] = set()
+    nxt = 0
+    q_blend: queue.Queue = queue.Queue(maxsize=4)
+    err: list[BaseException] = []
+
+    def flush() -> None:
+        nonlocal nxt
+        while nxt < source.frontier and nxt < len(source.pending) and source.pending[nxt] == 0:
+            f = frames[nxt]
+            with source.lock:
+                trs = source.by_frame.pop(nxt, ())
+            layer = {} if layer_sink else None
+            if trs and _blend_frame_np(
+                nxt,
+                sorted(trs, key=lambda t: (nxt in t.fade, t.start, t.track_id)),
+                acc,
+                f,
+                frame_hw,
+                layer,
+            ):
+                touched.add(nxt)
+            if layer_sink:
+                layer_sink(nxt, layer)
+            sink(nxt, f)
+            frames.release(nxt)
+            nxt += 1
+
+    def tail_worker() -> None:
+        try:
+            while True:
+                try:
+                    item = q_blend.get(timeout=0.2)
+                except queue.Empty:
+                    if err:
+                        return
+                    flush()
+                    continue
+                if item is None or err:
+                    return
+                tr, sp, wts, cc, restored = item
+                for k, fi in enumerate(sp):
+                    w = wts.get(fi, 0.0)
+                    if w <= 0:
+                        continue
+                    part = (w, restored[k], cc.pads[k], cc.sizes[k], cc.rects[k])
+                    acc.setdefault((tr.track_id, fi), []).append(part)
+                with source.lock:
+                    for fi in sp:
+                        source.pending[fi] -= 1
+                flush()
+        except BaseException as e:
+            err.append(e)
+
+    tail = threading.Thread(target=tail_worker, daemon=True)
+    tail.start()
+
+    leads: dict[tuple[int, int], dict] = {}
+    pending_full: list = []
+
+    def run_group(group: list) -> None:
+        to_ltx = [ltx is not None and _routes_to_ltx(tr, sp, ltx_min_size, frame_hw[0]) for _, tr, sp, _ in group]
+        ccs: list[ClipCanvas | None] = [None] * len(group)
+        outs: list[np.ndarray | None] = [None] * len(group)
+
+        small_idxs = [k for k, flag in enumerate(to_ltx) if not flag]
+        if small_idxs:
+            if vsr is None:
+                raise RuntimeError("Small mosaic routed to BasicVSR++ but JaxVideoRestorer was not loaded")
+            for k in small_idxs:
+                _, tr, sp, _ = group[k]
+                ccs[k] = build_clip_canvas(tr, sp, frames, CANVAS_SIZE)
+            res = vsr.restore_canvases([ccs[k].crops for k in small_idxs])
+            for k, r in zip(small_idxs, res):
+                outs[k] = r
+                leads.pop((group[k][1].track_id, group[k][2][0]), None)
+
+        for k in (k for k, flag in enumerate(to_ltx) if flag):
+            _, tr, sp, wts = group[k]
+            tr.ltx_frames.update(sp)
+            prev = leads.pop((tr.track_id, sp[0]), None)
+            ccs[k] = build_fixed_canvas_np(tr, sp, frames, ltx.canvas)
+            lead = lead_canvas_np(prev, ccs[k], frames, ltx.canvas) if prev else None
+            outs[k] = ltx.restore_clip(tr, sp, ccs[k], lead)
+            if wts.get(sp[-1], 1.0) < 1.0:
+                leads[(tr.track_id, sp[-1] - SEAM + 1)] = keep_lead(ccs[k], outs[k])
+
+        for (_, tr, sp, wts), cc, restored in zip(group, ccs, outs):
+            while not err:
+                try:
+                    q_blend.put((tr, sp, wts, cc, restored), timeout=2.0)
+                    break
+                except queue.Full:
+                    continue
+
+    def run_full() -> None:
+        nonlocal pending_full
+        grp, pending_full = pending_full, []
+        while grp[0][0] - nxt > max_ahead and not err:
+            time.sleep(0.02)
+        run_group(grp)
+
+    try:
+        while not err:
+            try:
+                job = source.q.get(timeout=0.5)
+            except queue.Empty:
+                if pending_full:
+                    run_full()
+                continue
+            if job is None:
+                break
+            if len(job[2]) == CLIP:
+                pending_full.append(job)
+                if len(pending_full) >= max(1, vsr_batch):
+                    run_full()
+            else:
+                if ltx is not None and any(j[1] is job[1] for j in pending_full):
+                    run_full()
+                while job[0] - nxt > max_ahead and not err:
+                    if pending_full:
+                        run_full()
+                    else:
+                        time.sleep(0.02)
+                run_group([job])
+        if pending_full and not err:
+            run_full()
+    except BaseException as e:
+        err.append(e)
+        raise
+    finally:
+        while True:
+            try:
+                q_blend.put(None, timeout=2.0)
+                break
+            except queue.Full:
+                if err:
+                    break
+        tail.join(timeout=60 if err else None)
+
+    if err:
+        raise err[0]
+    flush()
+    return touched

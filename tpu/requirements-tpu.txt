@@ -1,0 +1,12 @@
+# Core dependencies for running kukkiri on Google Cloud TPU / Colab TPU v6e (Trillium)
+# Install JAX for TPU first on TPU VMs / Colab:
+#   pip install -U "jax[tpu]" -f https://storage.googleapis.com/jax-releases/libtpu_releases.html
+# (Colab TPU runtimes already come with jax[tpu] preinstalled.)
+
+numpy>=1.26,<3
+safetensors>=0.4.5
+opencv-python-headless>=4.10
+av>=14.0
+onnx>=1.16
+onnxruntime>=1.19
+tqdm>=4.66
