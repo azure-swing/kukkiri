@@ -206,3 +206,230 @@ def test_tiny_ltx_transformer_scan_forward():
     out = jax.jit(lambda: ltx_video_forward(tokens, pos, ts, sigma, ctx, kf, params, cfg, "w8a16"))()
     assert out.shape == (1, 16, 8)
     assert bool(jnp.all(jnp.isfinite(out)))
+
+
+def test_ltx_transformer_compact_ts_and_qkv_fusion_parity():
+    """Verify fused QKV/KV weights and compact 3-segment AdaLN match the unfused dense reference."""
+    rng = np.random.default_rng(7)
+    cfg = LtxTransformerConfig(
+        num_attention_heads=4,
+        attention_head_dim=16,
+        in_channels=8,
+        out_channels=8,
+        num_layers=2,
+        cross_attention_dim=64,
+        apply_gated_attention=True,
+        cross_attention_adaln=True,
+        use_prompt_adaln_single=True,
+        ff_bias=False,
+        use_keyframes_abs_pos_embedding=True,
+    )
+    d = cfg.inner_dim  # 64
+
+    def _ql(ci, co, bias=True):
+        out = {
+            "weight": jnp.asarray(rng.integers(-60, 60, size=(ci, co), dtype=np.int8)),
+            "weight_scale": jnp.asarray(rng.uniform(0.005, 0.02, size=(co,)).astype(np.float32)),
+        }
+        if bias:
+            out["bias"] = jnp.asarray(rng.standard_normal((co,)).astype(np.float32) * 0.05)
+        return out
+
+    def _adaln(coeff):
+        return {
+            "t_lin1_w": jnp.asarray(rng.standard_normal((256, d)).astype(np.float32) * 0.05),
+            "t_lin1_b": jnp.asarray(rng.standard_normal((d,)).astype(np.float32) * 0.05),
+            "t_lin2_w": jnp.asarray(rng.standard_normal((d, d)).astype(np.float32) * 0.05),
+            "t_lin2_b": jnp.asarray(rng.standard_normal((d,)).astype(np.float32) * 0.05),
+            "lin_w": jnp.asarray(rng.standard_normal((d, coeff * d)).astype(np.float32) * 0.05),
+            "lin_b": jnp.asarray(rng.standard_normal((coeff * d,)).astype(np.float32) * 0.05),
+        }
+
+    def _attn():
+        return {
+            "q_norm": jnp.ones((d,), dtype=jnp.float32),
+            "k_norm": jnp.ones((d,), dtype=jnp.float32),
+            "to_q": _ql(d, d),
+            "to_k": _ql(d, d),
+            "to_v": _ql(d, d),
+            "to_out": _ql(d, d),
+            "to_gate_logits": _ql(d, cfg.num_attention_heads),
+        }
+
+    blks_unfused = []
+    blks_fused = []
+    for _ in range(cfg.num_layers):
+        a1 = _attn()
+        a2 = _attn()
+        ff_in = _ql(d, 4 * d, bias=False)
+        ff_out = _ql(4 * d, d, bias=False)
+        sst = jnp.asarray(rng.standard_normal((9, d)).astype(np.float32) * 0.05)
+        psst = jnp.asarray(rng.standard_normal((2, d)).astype(np.float32) * 0.05)
+        blks_unfused.append(
+            {
+                "attn1": a1,
+                "attn2": a2,
+                "ff_in": ff_in,
+                "ff_out": ff_out,
+                "scale_shift_table": sst,
+                "prompt_scale_shift_table": psst,
+            }
+        )
+        a1_f = {
+            "q_norm": a1["q_norm"],
+            "k_norm": a1["k_norm"],
+            "to_out": a1["to_out"],
+            "to_gate_logits": a1["to_gate_logits"],
+            "to_qkv": {
+                "weight": jnp.concatenate([a1["to_q"]["weight"], a1["to_k"]["weight"], a1["to_v"]["weight"]], axis=1),
+                "weight_scale": jnp.concatenate(
+                    [a1["to_q"]["weight_scale"], a1["to_k"]["weight_scale"], a1["to_v"]["weight_scale"]], axis=0
+                ),
+                "bias": jnp.concatenate([a1["to_q"]["bias"], a1["to_k"]["bias"], a1["to_v"]["bias"]], axis=0),
+            },
+        }
+        a2_f = {
+            "q_norm": a2["q_norm"],
+            "k_norm": a2["k_norm"],
+            "to_q": a2["to_q"],
+            "to_out": a2["to_out"],
+            "to_gate_logits": a2["to_gate_logits"],
+            "to_kv": {
+                "weight": jnp.concatenate([a2["to_k"]["weight"], a2["to_v"]["weight"]], axis=1),
+                "weight_scale": jnp.concatenate([a2["to_k"]["weight_scale"], a2["to_v"]["weight_scale"]], axis=0),
+                "bias": jnp.concatenate([a2["to_k"]["bias"], a2["to_v"]["bias"]], axis=0),
+            },
+        }
+        blks_fused.append(
+            {
+                "attn1": a1_f,
+                "attn2": a2_f,
+                "ff_in": ff_in,
+                "ff_out": ff_out,
+                "scale_shift_table": sst,
+                "prompt_scale_shift_table": psst,
+            }
+        )
+
+    base = {
+        "patchify_w": jnp.asarray(rng.standard_normal((8, d)).astype(np.float32) * 0.1),
+        "patchify_b": jnp.zeros((d,), dtype=jnp.float32),
+        "proj_out_w": jnp.asarray(rng.standard_normal((d, 8)).astype(np.float32) * 0.1),
+        "proj_out_b": jnp.zeros((8,), dtype=jnp.float32),
+        "scale_shift_table": jnp.asarray(rng.standard_normal((2, d)).astype(np.float32) * 0.05),
+        "adaln_single": _adaln(9),
+        "prompt_adaln_single": _adaln(2),
+        "keyframes_abs_pos_embedding": jnp.asarray(rng.standard_normal((1, d)).astype(np.float32) * 0.05),
+    }
+    params_unfused = {**base, "blocks": jax.tree_util.tree_map(lambda *xs: jnp.stack(xs, axis=0), *blks_unfused)}
+    params_fused = {**base, "blocks": jax.tree_util.tree_map(lambda *xs: jnp.stack(xs, axis=0), *blks_fused)}
+
+    tokens = jnp.asarray(rng.standard_normal((1, 16, 8)).astype(np.float32))
+    pos = jnp.zeros((1, 3, 16, 2), dtype=jnp.float32)
+    sigma = jnp.asarray([0.725], dtype=jnp.float32)
+    # 4 lead tokens (0.15*sigma), 4 target tokens (sigma), 8 ref tokens (0.0)
+    ts_dense = jnp.asarray([[0.15 * 0.725] * 4 + [0.725] * 4 + [0.0] * 8], dtype=jnp.float32)
+    ts_values_3 = jnp.asarray([[0.15 * 0.725, 0.725, 0.0]], dtype=jnp.float32)
+    is_lead = (jnp.arange(16) < 4)[None, :, None]
+    is_ref = (jnp.arange(16) >= 8)[None, :, None]
+    ctx = jnp.asarray(rng.standard_normal((1, 6, d)).astype(np.float32))
+    kf = (jnp.arange(16) < 2).astype(jnp.float32)[None, :, None]
+
+    ref_out = ltx_video_forward(tokens, pos, ts_dense, sigma, ctx, kf, params_unfused, cfg, "w8a16")
+    opt_out = ltx_video_forward(
+        tokens, pos, ts_dense, sigma, ctx, kf, params_fused, cfg, "w8a16", ts_segments=(ts_values_3, is_lead, is_ref)
+    )
+    assert np.allclose(np.asarray(ref_out), np.asarray(opt_out), atol=1e-4, rtol=1e-4)
+
+
+def test_vae_temporal_tiling_exact_alignment():
+    """Verify temporal tiling enforces 8k+1 encode lengths and exact 0-frame-shift decode alignment."""
+    from tpu.ltx_vae import JaxLtxVae
+
+    vae = object.__new__(JaxLtxVae)
+    vae.cfg = LtxVaeConfig(latent_channels=4)
+    vae.dtype = jnp.float32
+    vae.params = {}
+
+    seen_enc_lens: list[int] = []
+
+    def _mock_enc(v, _p):
+        f_in = int(v.shape[1])
+        assert (f_in - 1) % 8 == 0, f"Causal VAE tile must be 8k+1, got {f_in}"
+        seen_enc_lens.append(f_in)
+        f_lat = (f_in - 1) // 8 + 1
+        # Map frame 0 -> latent 0, and frames [8k-7..8k] -> mean at latent k
+        outs = [v[:, 0:1, :1, :1, :1]]
+        for k in range(1, f_lat):
+            outs.append(jnp.mean(v[:, 8 * k - 7 : 8 * k + 1, :1, :1, :1], axis=1, keepdims=True))
+        z = jnp.concatenate(outs, axis=1)
+        return jnp.broadcast_to(z, (v.shape[0], f_lat, v.shape[2] // 32, v.shape[3] // 32, 4))
+
+    def _mock_dec(z, _p):
+        # Inverse ramp: each latent value encodes its frame timestamp; interpolate linearly across 8 frames
+        f_lat = int(z.shape[1])
+        f_out = (f_lat - 1) * 8 + 1
+        # Place z[:, 0] at pixel 0, and z[:, k] at pixel 8*k, linearly interpolating in between
+        vals = [z[:, 0:1, :1, :1, :1]]
+        for k in range(1, f_lat):
+            prev_v = z[:, k - 1 : k, :1, :1, :1]
+            cur_v = z[:, k : k + 1, :1, :1, :1]
+            for s in range(1, 9):
+                vals.append(prev_v + (cur_v - prev_v) * (s / 8.0))
+        vid = jnp.concatenate(vals, axis=1)
+        assert vid.shape[1] == f_out
+        return jnp.broadcast_to(vid, (z.shape[0], f_out, z.shape[2] * 32, z.shape[3] * 32, 3))
+
+    vae._encode_jit = _mock_enc
+    vae._decode_jit = _mock_dec
+
+    # 97-frame clip with tile_frames=40 -> f_lat=13, tile_lat=6
+    f_total = 97
+    t_vals = jnp.arange(f_total, dtype=jnp.float32)[None, :, None, None, None]
+    vid_in = jnp.broadcast_to(t_vals, (1, f_total, 32, 32, 3))
+
+    z_full = _mock_enc(vid_in, {})
+    z_tiled = vae._tiled_encode_temporal(vid_in, tile_frames=40, overlap_frames=16)
+    assert all((n - 1) % 8 == 0 for n in seen_enc_lens)
+    assert np.allclose(np.asarray(z_full), np.asarray(z_tiled), atol=1e-5)
+
+    # Decode exact linear timestamp latents [0, 8, 16, ..., 96] -> must reconstruct [0, 1, ..., 96] exactly!
+    lat_ts = (jnp.arange(13, dtype=jnp.float32) * 8.0)[None, :, None, None, None]
+    z_in = jnp.broadcast_to(lat_ts, (1, 13, 1, 1, 4))
+    vid_tiled = vae._tiled_decode_temporal(z_in, tile_latents=6, overlap_latents=2)
+    expected = np.arange(97, dtype=np.float32)
+    actual = np.asarray(vid_tiled[0, :, 0, 0, 0])
+    assert np.allclose(actual, expected, atol=1e-4)
+
+
+def test_onnx_reshape_allowzero_and_extended_ops():
+    """Verify ONNX->JAX compiler handles Reshape(0), reverse Slice, and extended logical/scatter ops."""
+    from tpu.detector_jax import _eval_onnx_node
+
+    x = jnp.arange(24, dtype=jnp.float32).reshape(2, 3, 4)
+    # allowzero=0 (ONNX default): 0 copies dimension from input
+    [r] = _eval_onnx_node("Reshape", [x, np.array([0, -1], dtype=np.int64)], {}, jnp.float32)
+    assert r.shape == (2, 12)
+
+    # Reverse slice with negative step
+    arr = jnp.arange(6, dtype=jnp.float32)
+    [rev] = _eval_onnx_node(
+        "Slice",
+        [arr, np.array([5]), np.array([-999999]), np.array([0]), np.array([-1])],
+        {},
+        jnp.float32,
+    )
+    assert np.allclose(np.asarray(rev), np.array([5, 4, 3, 2, 1, 0], dtype=np.float32))
+
+    # Logical / comparison / scatter ops
+    [le] = _eval_onnx_node("LessOrEqual", [jnp.array([1.0, 2.0, 3.0]), jnp.array([2.0])], {}, jnp.float32)
+    assert np.array_equal(np.asarray(le), np.array([True, True, False]))
+
+    data = jnp.zeros((4,), dtype=jnp.float32)
+    [sc] = _eval_onnx_node(
+        "ScatterND",
+        [data, np.array([[1], [3]], dtype=np.int64), jnp.array([5.0, 7.0], dtype=jnp.float32)],
+        {},
+        jnp.float32,
+    )
+    assert np.allclose(np.asarray(sc), np.array([0.0, 5.0, 0.0, 7.0], dtype=np.float32))

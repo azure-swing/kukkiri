@@ -13,6 +13,7 @@ Why ONNX -> JAX?
 from __future__ import annotations
 
 import logging
+import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -133,9 +134,27 @@ def _eval_onnx_node(
         dt = compute_dtype if np.asarray(val).dtype == np.float16 else jnp.float32
         return [jnp.full(shape, float(val), dtype=dt)]
 
+    if op == "CastLike":
+        x = inputs[0]
+        ref = inputs[1]
+        if isinstance(x, np.ndarray) and isinstance(ref, np.ndarray):
+            return [x.astype(ref.dtype)]
+        to_dt = jnp.asarray(ref).dtype
+        if to_dt == jnp.float16:
+            to_dt = compute_dtype
+        return [jnp.asarray(x).astype(to_dt)]
+
     if op == "Reshape":
         x = inputs[0]
-        new_shape = tuple(_to_np_int_list(inputs[1]))
+        raw_shape = _to_np_int_list(inputs[1])
+        allowzero = int(attrs.get("allowzero", 0))
+        if not allowzero:
+            new_shape = tuple(
+                x.shape[i] if (d == 0 and i < x.ndim) else d
+                for i, d in enumerate(raw_shape)
+            )
+        else:
+            new_shape = tuple(raw_shape)
         if isinstance(x, np.ndarray):
             return [x.reshape(new_shape)]
         return [jnp.reshape(x, new_shape)]
@@ -207,7 +226,11 @@ def _eval_onnx_node(
             if st > 0:
                 s = max(0, min(dim, s if s >= 0 else dim + s))
                 e = max(0, min(dim, e if e >= 0 else dim + e))
-            sl[ax] = slice(s, e, st)
+                sl[ax] = slice(s, e, st)
+            else:
+                s = max(-1, min(dim - 1, s if s >= 0 else dim + s))
+                e = max(-1, min(dim - 1, e if e >= 0 else dim + e))
+                sl[ax] = slice(s, None if e < 0 else e, st)
         return [x[tuple(sl)]]
 
     if op == "Gather":
@@ -216,6 +239,31 @@ def _eval_onnx_node(
         if isinstance(x, np.ndarray) and isinstance(idx, np.ndarray):
             return [np.take(x, idx, axis=axis)]
         return [jnp.take(jnp.asarray(x), jnp.asarray(idx, dtype=jnp.int32), axis=axis)]
+
+    if op == "GatherElements":
+        x = jnp.asarray(inputs[0])
+        idx = jnp.asarray(inputs[1], dtype=jnp.int32)
+        axis = int(attrs.get("axis", 0))
+        axis = axis if axis >= 0 else x.ndim + axis
+        idx = jnp.where(idx < 0, idx + x.shape[axis], idx)
+        return [jnp.take_along_axis(x, idx, axis=axis)]
+
+    if op == "ScatterND":
+        data = jnp.asarray(inputs[0])
+        indices = jnp.asarray(inputs[1], dtype=jnp.int32)
+        updates = jnp.asarray(inputs[2]).astype(data.dtype)
+        idx_tuple = tuple(indices[..., i] for i in range(indices.shape[-1]))
+        reduction = attrs.get("reduction", b"none")
+        reduction = reduction.decode() if isinstance(reduction, bytes) else str(reduction)
+        if reduction == "add":
+            return [data.at[idx_tuple].add(updates)]
+        if reduction == "mul":
+            return [data.at[idx_tuple].multiply(updates)]
+        if reduction == "max":
+            return [data.at[idx_tuple].max(updates)]
+        if reduction == "min":
+            return [data.at[idx_tuple].min(updates)]
+        return [data.at[idx_tuple].set(updates)]
 
     if op == "Expand":
         x = inputs[0]
@@ -244,14 +292,18 @@ def _eval_onnx_node(
             return [jnp.pad(x, pad_width, mode="constant", constant_values=val)]
         return [jnp.pad(x, pad_width, mode="edge" if mode == "edge" else "reflect")]
 
-    # Elementwise arithmetic
-    if op in ("Add", "Sub", "Mul", "Div", "Pow", "Equal", "Less", "Greater", "Min", "Max"):
+    # Elementwise arithmetic & boolean logic
+    if op in (
+        "Add", "Sub", "Mul", "Div", "Pow", "Equal", "Less", "Greater",
+        "LessOrEqual", "GreaterOrEqual", "Min", "Max", "And", "Or",
+    ):
         a, b = inputs[0], inputs[1]
-        if isinstance(a, np.ndarray) and isinstance(b, np.ndarray) and a.dtype in (np.int32, np.int64):
+        if isinstance(a, np.ndarray) and isinstance(b, np.ndarray) and a.dtype in (np.int32, np.int64, np.bool_):
             fn_np = {
                 "Add": np.add, "Sub": np.subtract, "Mul": np.multiply, "Div": np.floor_divide,
                 "Pow": np.power, "Equal": np.equal, "Less": np.less, "Greater": np.greater,
-                "Min": np.minimum, "Max": np.maximum,
+                "LessOrEqual": np.less_equal, "GreaterOrEqual": np.greater_equal,
+                "Min": np.minimum, "Max": np.maximum, "And": np.logical_and, "Or": np.logical_or,
             }[op]
             return [fn_np(a, b)]
         ja, jb = jnp.asarray(a), jnp.asarray(b)
@@ -261,9 +313,14 @@ def _eval_onnx_node(
         fn = {
             "Add": jnp.add, "Sub": jnp.subtract, "Mul": jnp.multiply, "Div": jnp.divide,
             "Pow": jnp.power, "Equal": jnp.equal, "Less": jnp.less, "Greater": jnp.greater,
-            "Min": jnp.minimum, "Max": jnp.maximum,
+            "LessOrEqual": jnp.less_equal, "GreaterOrEqual": jnp.greater_equal,
+            "Min": jnp.minimum, "Max": jnp.maximum, "And": jnp.logical_and, "Or": jnp.logical_or,
         }[op]
         return [fn(ja, jb)]
+
+    if op == "Not":
+        x = inputs[0]
+        return [np.logical_not(x) if isinstance(x, np.ndarray) else jnp.logical_not(jnp.asarray(x))]
 
     if op == "Where":
         return [jnp.where(jnp.asarray(inputs[0]), jnp.asarray(inputs[1]), jnp.asarray(inputs[2]))]
@@ -274,7 +331,10 @@ def _eval_onnx_node(
         hi = jnp.asarray(inputs[2], dtype=x.dtype) if len(inputs) > 2 and inputs[2] is not None else None
         return [jnp.clip(x, lo, hi)]
 
-    if op in ("Relu", "Sigmoid", "Tanh", "Sqrt", "Exp", "Erf", "Abs", "Neg", "Sin", "Cos", "Floor", "Ceil", "Log", "Reciprocal"):
+    if op in (
+        "Relu", "Sigmoid", "Tanh", "Sqrt", "Exp", "Erf", "Abs", "Neg",
+        "Sin", "Cos", "Floor", "Ceil", "Log", "Reciprocal", "Softplus",
+    ):
         x = jnp.asarray(inputs[0])
         unary = {
             "Relu": jax.nn.relu,
@@ -291,6 +351,7 @@ def _eval_onnx_node(
             "Ceil": jnp.ceil,
             "Log": lambda t: jnp.log(t.astype(jnp.float32)).astype(t.dtype),
             "Reciprocal": lambda t: (1.0 / t.astype(jnp.float32)).astype(t.dtype),
+            "Softplus": lambda t: jax.nn.softplus(t.astype(jnp.float32)).astype(t.dtype),
         }[op]
         return [unary(x)]
 
@@ -304,7 +365,7 @@ def _eval_onnx_node(
         axis = int(attrs.get("axis", -1))
         return [jax.nn.softmax(x.astype(jnp.float32), axis=axis).astype(x.dtype)]
 
-    if op in ("ReduceMean", "ReduceSum"):
+    if op in ("ReduceMean", "ReduceSum", "ReduceMax", "ReduceMin"):
         x = jnp.asarray(inputs[0])
         keepdims = bool(attrs.get("keepdims", 1))
         if len(inputs) > 1 and inputs[1] is not None:
@@ -313,8 +374,60 @@ def _eval_onnx_node(
             axes = tuple(int(a) for a in attrs["axes"])
         else:
             axes = None
+        if op in ("ReduceMax", "ReduceMin"):
+            fn = jnp.max if op == "ReduceMax" else jnp.min
+            return [fn(x, axis=axes, keepdims=keepdims)]
         fn = jnp.mean if op == "ReduceMean" else jnp.sum
         return [fn(x.astype(jnp.float32), axis=axes, keepdims=keepdims).astype(x.dtype)]
+
+    if op in ("ArgMax", "ArgMin"):
+        x = jnp.asarray(inputs[0])
+        axis = int(attrs.get("axis", 0))
+        keepdims = bool(attrs.get("keepdims", 1))
+        fn = jnp.argmax if op == "ArgMax" else jnp.argmin
+        return [fn(x, axis=axis, keepdims=keepdims).astype(jnp.int32)]
+
+    if op == "CumSum":
+        x = jnp.asarray(inputs[0])
+        axis = int(np.asarray(inputs[1]).item())
+        exclusive = bool(attrs.get("exclusive", 0))
+        reverse = bool(attrs.get("reverse", 0))
+        if reverse:
+            x = jnp.flip(x, axis=axis)
+        y = jnp.cumsum(x, axis=axis)
+        if exclusive:
+            y = y - x
+        if reverse:
+            y = jnp.flip(y, axis=axis)
+        return [y]
+
+    if op == "Trilu":
+        x = jnp.asarray(inputs[0])
+        k = int(np.asarray(inputs[1]).item()) if len(inputs) > 1 and inputs[1] is not None else 0
+        upper = bool(attrs.get("upper", 1))
+        return [jnp.triu(x, k=k) if upper else jnp.tril(x, k=k)]
+
+    if op == "DepthToSpace":
+        x = jnp.asarray(inputs[0])  # NCHW
+        bs = int(attrs["blocksize"])
+        mode = attrs.get("mode", b"DCR")
+        mode = mode.decode() if isinstance(mode, bytes) else str(mode)
+        n, c, h, w = x.shape
+        if mode == "CRD":
+            y = x.reshape(n, c // (bs * bs), bs, bs, h, w)
+            y = jnp.transpose(y, (0, 1, 4, 2, 5, 3))
+        else:
+            y = x.reshape(n, bs, bs, c // (bs * bs), h, w)
+            y = jnp.transpose(y, (0, 3, 4, 1, 5, 2))
+        return [y.reshape(n, c // (bs * bs), h * bs, w * bs)]
+
+    if op == "SpaceToDepth":
+        x = jnp.asarray(inputs[0])  # NCHW
+        bs = int(attrs["blocksize"])
+        n, c, h, w = x.shape
+        y = x.reshape(n, c, h // bs, bs, w // bs, bs)
+        y = jnp.transpose(y, (0, 3, 5, 1, 2, 4))
+        return [y.reshape(n, c * bs * bs, h // bs, w // bs)]
 
     if op == "LayerNormalization":
         x = jnp.asarray(inputs[0])
@@ -367,9 +480,16 @@ def _eval_onnx_node(
         pads = attrs.get("pads")
         if pads is not None:
             k = x.ndim - 2
-            padding = tuple((int(pads[i]), int(pads[i + k])) for i in range(k))
+            padding: Any = tuple((int(pads[i]), int(pads[i + k])) for i in range(k))
         else:
-            padding = "VALID"
+            auto_pad = attrs.get("auto_pad", b"NOTSET")
+            auto_pad = auto_pad.decode() if isinstance(auto_pad, bytes) else str(auto_pad)
+            if auto_pad == "SAME_UPPER":
+                padding = "SAME"
+            elif auto_pad == "SAME_LOWER":
+                padding = "SAME_LOWER"
+            else:
+                padding = "VALID"
         y = lax.conv_general_dilated(
             lhs=x,
             rhs=w,
@@ -484,6 +604,7 @@ class _OnnxJaxRunner:
         # Pre-parse node metadata once
         self.nodes = [(n.op_type, list(n.input), list(n.output), _attr_map(n)) for n in self.graph.node]
         self._compiled = jax.jit(self._forward)
+        self._compiled_u8 = jax.jit(self._forward_bgr_u8)
 
     def _forward(self, x: jax.Array, params: dict[str, jax.Array]) -> tuple[jax.Array, ...]:
         env: dict[str, Any] = {**self.static_init, **params, self.input_name: x}
@@ -495,8 +616,22 @@ class _OnnxJaxRunner:
                     env[name] = val
         return tuple(jnp.asarray(env[n]) for n in self.output_names)
 
+    def _forward_bgr_u8(self, x_bgr_u8: jax.Array, params: dict[str, jax.Array]) -> tuple[jax.Array, ...]:
+        # Fuse BGR->RGB, [0, 1] scaling, ImageNet normalization, and NHWC->NCHW inside XLA (4x less transfer)
+        mean = jnp.asarray(IMAGENET_MEAN, dtype=jnp.float32)[None, None, None, :]
+        std = jnp.asarray(IMAGENET_STD, dtype=jnp.float32)[None, None, None, :]
+        x_rgb = x_bgr_u8[..., ::-1].astype(jnp.float32) * (1.0 / 255.0)
+        x_norm = ((x_rgb - mean) / std).astype(self.compute_dtype)
+        x_nchw = jnp.transpose(x_norm, (0, 3, 1, 2))
+        return self._forward(x_nchw, params)
+
     def __call__(self, x_nchw: jax.Array) -> dict[str, np.ndarray]:
         outs = self._compiled(x_nchw.astype(self.compute_dtype), self.params)
+        outs = jax.block_until_ready(outs)
+        return {name: np.asarray(val.astype(jnp.float32)) for name, val in zip(self.output_names, outs)}
+
+    def run_bgr_u8(self, x_bgr_u8: np.ndarray | jax.Array) -> dict[str, np.ndarray]:
+        outs = self._compiled_u8(jnp.asarray(x_bgr_u8, dtype=jnp.uint8), self.params)
         outs = jax.block_until_ready(outs)
         return {name: np.asarray(val.astype(jnp.float32)) for name, val in zip(self.output_names, outs)}
 
@@ -509,6 +644,10 @@ class _OnnxOrtRunner:
 
         opts = ort.SessionOptions()
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        # Cap ORT threads so CPU fallback does not starve FFmpeg decode/encode threads on TPU host VMs
+        n_cpu = os.cpu_count() or 4
+        opts.intra_op_num_threads = max(2, min(8, n_cpu // 2))
+        opts.inter_op_num_threads = 1
         self.sess = ort.InferenceSession(str(onnx_path), sess_options=opts, providers=["CPUExecutionProvider"])
         inp = self.sess.get_inputs()[0]
         self.input_name = inp.name
@@ -548,9 +687,9 @@ class JaxMosaicDetector:
             try:
                 t0 = time.time()
                 runner = _OnnxJaxRunner(self.onnx_path, self.dtype)
-                # Trace + compile once on a dummy static batch
-                dummy = jnp.zeros((runner.batch_size, 3, runner.resolution, runner.resolution), dtype=self.dtype)
-                _ = runner(dummy)
+                # Trace + compile once on a dummy static uint8 BGR batch
+                dummy_u8 = np.zeros((runner.batch_size, runner.resolution, runner.resolution, 3), dtype=np.uint8)
+                _ = runner.run_bgr_u8(dummy_u8)
                 self._runner = runner
                 self.batch_size = runner.batch_size
                 self.resolution = runner.resolution
@@ -583,6 +722,14 @@ class JaxMosaicDetector:
             self.resolution,
         )
 
+    def _preprocess_u8(self, frames_bgr: list[np.ndarray]) -> np.ndarray:
+        res = self.resolution
+        B = self.batch_size
+        batch = np.zeros((B, res, res, 3), dtype=np.uint8)
+        for idx, frame in enumerate(frames_bgr):
+            batch[idx] = cv2.resize(frame, (res, res), interpolation=cv2.INTER_LINEAR)
+        return batch
+
     def _preprocess(self, frames_bgr: list[np.ndarray]) -> np.ndarray:
         res = self.resolution
         B = self.batch_size
@@ -603,8 +750,10 @@ class JaxMosaicDetector:
             chunk = frames_bgr[start : start + B]
             n = len(chunk)
             H, W = chunk[0].shape[:2]
-            inp = self._preprocess(chunk)
-            outs = self._runner(jnp.asarray(inp) if self.backend_used == "jax" else inp)
+            if self.backend_used == "jax":
+                outs = self._runner.run_bgr_u8(self._preprocess_u8(chunk))
+            else:
+                outs = self._runner(self._preprocess(chunk))
 
             # Resolve output names ("dets", "labels", "masks") cleanly
             dets = outs.get("dets")

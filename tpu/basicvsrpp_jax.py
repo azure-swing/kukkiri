@@ -213,43 +213,42 @@ def _propagate_branch(
 
     # Concatenate static per-step features along channels: (T, N, H, W, (1 + len(prev)) * C)
     step_feats = jnp.concatenate([sp_in, *prev_in], axis=-1) if prev_in else sp_in
-    step_indices = jnp.arange(t_len, dtype=jnp.int32)
+    zero_feat = jnp.zeros((n, h, w, c), dtype=spatial_seq.dtype)
 
-    init_prop = jnp.zeros((n, h, w, c), dtype=spatial_seq.dtype)
-    init_prev2 = jnp.zeros((n, h, w, c), dtype=spatial_seq.dtype)
-    init_flow_prev = jnp.zeros((n, h, w, 2), dtype=flows_seq.dtype)
+    # Peel step 0 (no alignment) and step 1 (first-order alignment only) outside jax.lax.scan
+    # so the main temporal scan over frames 2..T-1 runs with zero nested lax.cond branches.
+    out0 = zero_feat + _resblocks_with_input_conv(jnp.concatenate([step_feats[0], zero_feat], axis=-1), backbone_p)
+    if t_len == 1:
+        return out0[None]
+
+    flow1 = fl_in[1]
+    feat_cur1 = step_feats[1][..., :c]
+    cond_n1_1 = _flow_warp_nhwc(out0, flow1, padding_mode="zeros")
+    zero_flow = jnp.zeros_like(flow1)
+    cond1 = jnp.concatenate([cond_n1_1, feat_cur1, jnp.zeros_like(cond_n1_1)], axis=-1)
+    aligned1 = _deform_align_forward(jnp.concatenate([out0, zero_feat], axis=-1), cond1, flow1, zero_flow, deform_p)
+    out1 = aligned1 + _resblocks_with_input_conv(jnp.concatenate([step_feats[1], aligned1], axis=-1), backbone_p)
+    if t_len == 2:
+        out_seq = jnp.stack([out0, out1], axis=0)
+        return out_seq[::-1] if is_backward else out_seq
 
     def _step(carry, xs):
         feat_prop, feat_n2_prev, flow_prev = carry
-        idx, feat_cur_and_prev, flow_n1 = xs
+        feat_cur_and_prev, flow_n1 = xs
         feat_current = feat_cur_and_prev[..., :c]
 
-        def _do_align(_):
-            cond_n1 = _flow_warp_nhwc(feat_prop, flow_n1, padding_mode="zeros")
-
-            def _do_second_order(__):
-                f_n2 = flow_n1 + _flow_warp_nhwc(flow_prev, flow_n1, padding_mode="zeros")
-                c_n2 = _flow_warp_nhwc(feat_n2_prev, f_n2, padding_mode="zeros")
-                return feat_n2_prev, f_n2, c_n2
-
-            def _no_second_order(__):
-                return (
-                    jnp.zeros_like(feat_prop),
-                    jnp.zeros_like(flow_n1),
-                    jnp.zeros_like(cond_n1),
-                )
-
-            feat_n2, flow_n2, cond_n2 = jax.lax.cond(idx > 1, _do_second_order, _no_second_order, None)
-            cond = jnp.concatenate([cond_n1, feat_current, cond_n2], axis=-1)
-            fp_cat = jnp.concatenate([feat_prop, feat_n2], axis=-1)
-            return _deform_align_forward(fp_cat, cond, flow_n1, flow_n2, deform_p)
-
-        aligned = jax.lax.cond(idx > 0, _do_align, lambda _: feat_prop, None)
+        cond_n1 = _flow_warp_nhwc(feat_prop, flow_n1, padding_mode="zeros")
+        flow_n2 = flow_n1 + _flow_warp_nhwc(flow_prev, flow_n1, padding_mode="zeros")
+        cond_n2 = _flow_warp_nhwc(feat_n2_prev, flow_n2, padding_mode="zeros")
+        cond = jnp.concatenate([cond_n1, feat_current, cond_n2], axis=-1)
+        fp_cat = jnp.concatenate([feat_prop, feat_n2_prev], axis=-1)
+        aligned = _deform_align_forward(fp_cat, cond, flow_n1, flow_n2, deform_p)
         bb_in = jnp.concatenate([feat_cur_and_prev, aligned], axis=-1)
         out_prop = aligned + _resblocks_with_input_conv(bb_in, backbone_p)
         return (out_prop, feat_prop, flow_n1), out_prop
 
-    _, out_seq = jax.lax.scan(_step, (init_prop, init_prev2, init_flow_prev), (step_indices, step_feats, fl_in))
+    _, out_rest = jax.lax.scan(_step, (out1, out0, flow1), (step_feats[2:], fl_in[2:]))
+    out_seq = jnp.concatenate([out0[None], out1[None], out_rest], axis=0)
     return out_seq[::-1] if is_backward else out_seq
 
 
@@ -418,6 +417,7 @@ class JaxVideoRestorer:
         *,
         dtype: jnp.dtype | None = None,
         buckets: tuple[int, ...] = DEFAULT_VSR_FRAME_BUCKETS,
+        static_batch: int = 4,
         ltx=None,
         ltx_min_size: float = 0.09,
     ) -> None:
@@ -425,6 +425,7 @@ class JaxVideoRestorer:
         wfile = p if p.is_file() else restorer_weights(p)
         self.dtype = dtype if dtype is not None else preferred_compute_dtype()
         self.buckets = buckets
+        self.static_batch = max(1, int(static_batch))
         self.params = load_basicvsrpp_params(wfile, dtype=self.dtype)
         self._forward_jit = jax.jit(basicvsrpp_forward)
         self.ltx = ltx
@@ -452,7 +453,7 @@ class JaxVideoRestorer:
         return np.ascontiguousarray(out_rgb[..., ::-1])
 
     def restore_canvases(self, clips: list[np.ndarray]) -> list[np.ndarray]:
-        """Batch-restore clips padded to common static buckets."""
+        """Batch-restore clips padded to static frame buckets AND static batch sizes (1 or static_batch)."""
         if not clips:
             return []
         if len(clips) == 1:
@@ -464,19 +465,28 @@ class JaxVideoRestorer:
             b_len = select_bucket(c.shape[0], self.buckets) if self.buckets else c.shape[0]
             groups.setdefault((b_len, c.shape[1], c.shape[2]), []).append(i)
 
+        sb = self.static_batch
         for (b_len, _, _), idxs in groups.items():
-            padded = []
-            orig_lens = []
-            for i in idxs:
-                arr = np.ascontiguousarray(clips[i], dtype=np.uint8)
-                n = arr.shape[0]
-                orig_lens.append(n)
-                if b_len > n:
-                    arr = np.concatenate([arr, np.repeat(arr[-1:], b_len - n, axis=0)], axis=0)
-                padded.append(arr[..., ::-1])
-            batch_rgb = jnp.asarray(np.stack(padded, axis=0), dtype=jnp.float32) / 255.0
-            y_rgb = jax.block_until_ready(self._forward_jit(batch_rgb.astype(self.dtype), self.params))
-            y_u8 = np.asarray(jnp.clip(jnp.round(y_rgb.astype(jnp.float32) * 255.0), 0, 255).astype(np.uint8))
-            for b_i, (orig_idx, n) in enumerate(zip(idxs, orig_lens)):
-                out[orig_idx] = np.ascontiguousarray(y_u8[b_i, :n, ..., ::-1])
+            for chunk_start in range(0, len(idxs), sb):
+                chunk_idxs = idxs[chunk_start : chunk_start + sb]
+                if len(chunk_idxs) == 1:
+                    out[chunk_idxs[0]] = self.restore_canvas(clips[chunk_idxs[0]])
+                    continue
+                padded = []
+                orig_lens = []
+                for i in chunk_idxs:
+                    arr = np.ascontiguousarray(clips[i], dtype=np.uint8)
+                    n = arr.shape[0]
+                    orig_lens.append(n)
+                    if b_len > n:
+                        arr = np.concatenate([arr, np.repeat(arr[-1:], b_len - n, axis=0)], axis=0)
+                    padded.append(arr[..., ::-1])
+                # Pad batch dim to static_batch so XLA never recompiles for intermediate batch sizes (e.g. 2, 3)
+                while len(padded) < sb:
+                    padded.append(padded[-1])
+                batch_rgb = jnp.asarray(np.stack(padded, axis=0), dtype=jnp.float32) / 255.0
+                y_rgb = jax.block_until_ready(self._forward_jit(batch_rgb.astype(self.dtype), self.params))
+                y_u8 = np.asarray(jnp.clip(jnp.round(y_rgb.astype(jnp.float32) * 255.0), 0, 255).astype(np.uint8))
+                for b_i, (orig_idx, n) in enumerate(zip(chunk_idxs, orig_lens)):
+                    out[orig_idx] = np.ascontiguousarray(y_u8[b_i, :n, ..., ::-1])
         return out  # type: ignore[return-value]

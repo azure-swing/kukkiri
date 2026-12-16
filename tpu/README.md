@@ -8,19 +8,23 @@ All TPU code is isolated inside this `tpu/` directory so upstream `kukkiri/` fil
 
 ## Key TPU v6e Optimizations
 
-1. **48-Layer `jax.lax.scan` Transformer Compilation (`tpu/ltx_transformer.py`)**
-   - Stacks all 48 identical LTX-2.5 DiT blocks along axis 0 into a single PyTree and executes them via `jax.lax.scan`.
-   - XLA compiles **1 block** instead of unrolling 48 (~15 s compile vs several minutes).
-2. **INT8 Weight Residency Inside 32 GB HBM (`tpu/ops.py`, `tpu/weights.py`)**
+1. **48-Layer `jax.lax.scan` + Unified Single-Graph Euler Scan (`tpu/ltx_transformer.py`, `tpu/ltx_restorer.py`)**
+   - Stacks all 48 identical LTX-2.5 DiT blocks along axis 0 on host CPU before upload (eliminating 2x HBM peak during load) and executes them via `jax.lax.scan`.
+   - Unifies no-lead and with-lead inference into a single JIT graph (`lead_strength = 0.0` vs `0.85`) and scans the distilled Euler steps via `jax.lax.scan` (4x fewer compiled scan bodies per bucket).
+   - Evaluates AdaLN-Single only on the 3 discrete IC-LoRA timestep buckets (~220 KB instead of streaming a 490 MB modulation tensor 48x from HBM).
+   - Fuses self-attention `to_q`/`to_k`/`to_v` into `to_qkv` (and cross-attention `to_k`/`to_v` into `to_kv`) at load time.
+2. **INT8 Weight Residency Inside 32 GB HBM + Pallas TPU FlashAttention (`tpu/ops.py`, `tpu/weights.py`)**
    - Keeps the 22B distilled LTX-2.5 weights in INT8 (~13.4 GB) + 3D VAE in BF16 (~1.5 GB) = **~15 GB total HBM**.
+   - Dispatches self-attention (`head_dim=128`, `T % 128 == 0`) to Pallas TPU `flash_attention` so the `O(T^2)` score matrix (~5.7 GB for 97-frame clips) is never materialized in HBM.
    - Fits comfortably on a **single TPU v6e-1 (32 GB HBM)** with **zero CPU offload and zero 3-pass staging**.
    - Supports two matmul modes:
-     - `--quant w8a16` (default): INT8 weights dequantized on the fly to BF16 inside fused XLA matmuls (TPU v6e 918 TFLOPS BF16).
+     - `--quant w8a16` (default): INT8 weights cast to BF16 inside fused XLA matmuls with post-matmul FP32 per-channel scaling (TPU v6e 918 TFLOPS BF16).
      - `--quant w8a8`: Dynamic per-token INT8 activation quantization + native `INT8 x INT8 -> INT32` dot_general (TPU v6e 1836 TOPS INT8 MXU, matching `kukkiri.ltx.Int8Linear`).
    - Merges `kiyo-ltx-v1.1` LoRA adapters directly into INT8 weights at load time (zero runtime LoRA overhead).
-3. **Native NDHWC / NHWC 3D Video VAE (`tpu/ltx_vae.py`)**
+3. **Native NDHWC / NHWC 3D Video VAE with Fused `uint8` I/O (`tpu/ltx_vae.py`)**
    - Exact JAX port of `CausalVideoAutoencoder` (170 tensors) operating natively in TPU-optimal `NDHWC` layout with pre-transposed `DHWIO` kernels.
-   - Includes temporal tiling (`--vae-tile-frames`) for very long or `--full-frame` clips.
+   - Fuses `uint8 BGR <-> BF16 RGB` conversion and finiteness checks directly inside VAE JIT (4x lower host↔TPU PCIe transfer).
+   - Includes exact causal-aligned temporal tiling (`--vae-tile-frames`) for very long or `--full-frame` clips.
 4. **Static Temporal Bucketing + Persistent XLA Cache (`tpu/runtime.py`)**
    - Clips pad to fixed temporal buckets (`17, 33, 49, 65, 81, 97` for LTX; `16, 32, 64, 96` for BasicVSR++) so XLA executables are reused across clips.
    - Persistent compilation cache (`--xla-cache`, e.g. on Google Drive in Colab) eliminates recompilation across restarts.

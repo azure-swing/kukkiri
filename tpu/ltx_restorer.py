@@ -84,31 +84,35 @@ def _unpatchify_latent_ndhwc(tokens: jax.Array, f: int, h: int, w: int) -> jax.A
 
 def _denoise_core(
     ref_latent_ndhwc: jax.Array,
-    lead_latent_ndhwc: jax.Array | None,
+    lead_latent_ndhwc: jax.Array,
+    lead_strength: jax.Array,
     noise_tokens: jax.Array,
     context: jax.Array,
     params: dict,
     cfg: LtxTransformerConfig,
     quant_mode: QuantMode,
 ) -> jax.Array:
-    """JIT-compiled IC-LoRA 2-step Euler denoising loop on TPU."""
+    """Unified JIT-compiled IC-LoRA Euler denoising loop on TPU.
+
+    Uses a single static graph for both no-lead (``lead_strength=0.0``) and with-lead
+    (``lead_strength=0.85``) clips, scans the Euler steps via ``jax.lax.scan`` (4x fewer
+    compiled 48-block scan bodies per bucket), and passes compact 3-segment AdaLN
+    timesteps (~220 KB instead of 490 MB).
+    """
     b, f_lat, h_lat, w_lat, c = ref_latent_ndhwc.shape
     dtype = ref_latent_ndhwc.dtype
     n_tgt = f_lat * h_lat * w_lat
     tokens_per_frame = h_lat * w_lat
 
     ref_tokens = _patchify_latent_ndhwc(ref_latent_ndhwc)  # (B, n_tgt, C)
+    lead_tokens = _patchify_latent_ndhwc(lead_latent_ndhwc)  # (B, n_lead, C)
+    n_lead = lead_tokens.shape[1]
     pos_single = _video_positions_jax(b, f_lat, h_lat, w_lat, fps=FPS, causal_fix=True)
 
     # Target initial clean latent & denoise mask
-    tgt_clean = jnp.zeros((b, n_tgt, c), dtype=dtype)
-    tgt_mask = jnp.ones((b, n_tgt, 1), dtype=jnp.float32)
-
-    if lead_latent_ndhwc is not None:
-        lead_tokens = _patchify_latent_ndhwc(lead_latent_ndhwc)
-        n_lead = lead_tokens.shape[1]
-        tgt_clean = tgt_clean.at[:, :n_lead].set(lead_tokens.astype(dtype))
-        tgt_mask = tgt_mask.at[:, :n_lead].set(1.0 - LEAD_STRENGTH)
+    lead_str_f32 = lead_strength.astype(jnp.float32)
+    tgt_clean = jnp.zeros((b, n_tgt, c), dtype=dtype).at[:, :n_lead].set(lead_tokens.astype(dtype))
+    tgt_mask = jnp.ones((b, n_tgt, 1), dtype=jnp.float32).at[:, :n_lead].set(1.0 - lead_str_f32)
 
     # Keyframes mask marks only target's first latent frame (not reference tokens)
     kf_tgt = jnp.zeros((b, n_tgt, 1), dtype=jnp.float32).at[:, :tokens_per_frame].set(1.0)
@@ -121,20 +125,34 @@ def _denoise_core(
     denoise_mask = jnp.concatenate([tgt_mask, ref_mask], axis=1)
     positions = jnp.concatenate([pos_single, pos_single], axis=2)
 
+    # Boolean masks for compact 3-segment AdaLN modulation (lead / target / ref)
+    tok_idx = jnp.arange(2 * n_tgt, dtype=jnp.int32)
+    is_lead = jnp.broadcast_to((tok_idx < n_lead)[None, :, None], (b, 2 * n_tgt, 1))
+    is_ref = jnp.broadcast_to((tok_idx >= n_tgt)[None, :, None], (b, 2 * n_tgt, 1))
+
     # GaussianNoiser(noise_scale=1.0): lerp(clean, noise, denoise_mask)
     latent = (
         clean_latent.astype(jnp.float32) * (1.0 - denoise_mask)
         + noise_tokens.astype(jnp.float32) * denoise_mask
     ).astype(dtype)
 
-    # Distilled Euler steps: SIGMAS = (1.0, 0.725, 0.0)
-    for step_idx in range(len(SIGMAS) - 1):
-        sigma_val = float(SIGMAS[step_idx])
-        sigma_next = float(SIGMAS[step_idx + 1])
-        sigma_vec = jnp.full((b,), sigma_val, dtype=jnp.float32)
+    # Scan distilled Euler steps via jax.lax.scan: SIGMAS = (1.0, 0.725, 0.0)
+    sigmas_cur = jnp.asarray(SIGMAS[:-1], dtype=jnp.float32)
+    sigmas_next = jnp.asarray(SIGMAS[1:], dtype=jnp.float32)
 
+    def _euler_step(carry_latent, step_sigmas):
+        sigma_val, sigma_next = step_sigmas
+        sigma_vec = jnp.full((b,), sigma_val, dtype=jnp.float32)
+        ts_values_3 = jnp.stack(
+            [
+                (1.0 - lead_str_f32) * sigma_vec,  # segment 0: lead tokens
+                sigma_vec,                         # segment 1: unconditioned target tokens
+                jnp.zeros_like(sigma_vec),         # segment 2: clean reference tokens
+            ],
+            axis=1,
+        )
         denoised = x0_predict(
-            latent,
+            carry_latent,
             positions,
             denoise_mask,
             sigma_vec,
@@ -143,6 +161,7 @@ def _denoise_core(
             params,
             cfg,
             quant_mode=quant_mode,
+            ts_segments=(ts_values_3, is_lead, is_ref),
         )
         # post_process_latent: clamp conditioned positions back to clean_latent
         denoised = (
@@ -152,8 +171,11 @@ def _denoise_core(
 
         # EulerDiffusionStep
         dt = sigma_next - sigma_val
-        velocity = (latent.astype(jnp.float32) - denoised.astype(jnp.float32)) / sigma_val
-        latent = (latent.astype(jnp.float32) + velocity * dt).astype(dtype)
+        velocity = (carry_latent.astype(jnp.float32) - denoised.astype(jnp.float32)) / sigma_val
+        next_latent = (carry_latent.astype(jnp.float32) + velocity * dt).astype(dtype)
+        return next_latent, None
+
+    latent, _ = jax.lax.scan(_euler_step, latent, (sigmas_cur, sigmas_next))
 
     # Clear reference conditioning tokens and unpatchify back to (B, F', H', W', C)
     out_tokens = latent[:, :n_tgt]
@@ -163,8 +185,8 @@ def _denoise_core(
 class JaxLtxRestorer:
     """Drop-in TPU/JAX replacement for ``kukkiri.ltx.LtxRestorer``.
 
-    Keeps full transformer + 3D VAE resident in TPU HBM (only ~15 GB total with INT8
-    weights), compiles once per static frame bucket, and exposes ``restore_canvas`` /
+    Keeps full transformer + 3D VAE resident in TPU HBM (~15 GB total with INT8 weights),
+    compiles a single unified graph per static frame bucket, and exposes ``restore_canvas`` /
     ``restore_clip`` / ``warm`` compatible with kukkiri's streaming pipeline.
     """
 
@@ -204,22 +226,21 @@ class JaxLtxRestorer:
         )
         self.vae = JaxLtxVae(vae_path, dtype=self.dtype)
 
-        # Separate JIT handles for no-lead vs with-lead (two static call signatures)
-        self._denoise_no_lead = jax.jit(
-            lambda ref, noise, ctx, p: _denoise_core(ref, None, noise, ctx, p, self.cfg, self.quant_mode)
-        )
-        self._denoise_with_lead = jax.jit(
-            lambda ref, lead, noise, ctx, p: _denoise_core(ref, lead, noise, ctx, p, self.cfg, self.quant_mode)
+        # Single unified JIT graph handles both no-lead (lead_strength=0.0) and with-lead (0.85)
+        self._denoise_jit = jax.jit(
+            lambda ref, lead, lstr, noise, ctx, p: _denoise_core(
+                ref, lead, lstr, noise, ctx, p, self.cfg, self.quant_mode
+            )
         )
         self._rng_key = jax.random.PRNGKey(SEED)
 
     def warm(self, n_frames: int = CLIP) -> None:
-        """Pre-compile the primary clip bucket (both no-lead and with-lead graphs)."""
+        """Pre-compile the primary clip bucket (unified graph + lead VAE encoder)."""
         t0 = time.time()
         bucket = select_bucket(pad_len(n_frames), self.buckets)
-        logger.info("TPU LTX: warming XLA graphs for %dx%d bucket=%d frames...", self.canvas, self.canvas, bucket)
+        logger.info("TPU LTX: warming XLA graph for %dx%d bucket=%d frames...", self.canvas, self.canvas, bucket)
         blank = np.zeros((bucket, self.canvas, self.canvas, 3), dtype=np.uint8)
-        self.restore_canvas(blank)
+        # Warming with lead compiles both the unified denoise graph and the LEAD-frame VAE encoder once
         self.restore_canvas(blank, blank[:LEAD])
         logger.info("TPU LTX: warmup complete in %.1f s", time.time() - t0)
 
@@ -245,35 +266,32 @@ class JaxLtxRestorer:
             pad_frames = np.repeat(x_bgr[-1:], m - n, axis=0)
             x_bgr = np.concatenate([x_bgr, pad_frames], axis=0)
 
-        # BGR -> RGB, scale to [-1, 1], add batch dim -> (1, M, H, W, 3)
-        x_rgb = jnp.asarray(x_bgr[..., ::-1], dtype=jnp.float32) / 127.5 - 1.0
-        ref_latent = self.vae.encode(x_rgb[None], temporal_tile_frames=self.vae_tile_frames)
+        # Fused uint8 BGR -> BF16 RGB [-1, 1] inside VAE JIT (4x less Host->TPU transfer)
+        ref_latent = self.vae.encode_bgr_u8(x_bgr[None], temporal_tile_frames=self.vae_tile_frames)
+        b, f_lat, h_lat, w_lat, c = ref_latent.shape
+        lead_f_lat = min((LEAD - 1) // SCALE_T + 1, f_lat)
 
-        lead_latent = None
         if lead is not None:
             y_bgr = np.ascontiguousarray(lead, dtype=np.uint8)
-            y_rgb = jnp.asarray(y_bgr[..., ::-1], dtype=jnp.float32) / 127.5 - 1.0
-            lead_latent = self.vae.encode(y_rgb[None])
+            lead_latent = self.vae.encode_bgr_u8(y_bgr[None])
+            if lead_latent.shape[1] > lead_f_lat:
+                lead_latent = lead_latent[:, :lead_f_lat]
+            lead_strength = jnp.float32(LEAD_STRENGTH)
+        else:
+            lead_latent = jnp.zeros((b, lead_f_lat, h_lat, w_lat, c), dtype=self.dtype)
+            lead_strength = jnp.float32(0.0)
 
-        b, f_lat, h_lat, w_lat, c = ref_latent.shape
         n_total_tokens = 2 * f_lat * h_lat * w_lat
         noise = jax.random.normal(self._rng_key, (b, n_total_tokens, c), dtype=jnp.float32).astype(self.dtype)
 
-        if lead_latent is None:
-            out_latent = self._denoise_no_lead(ref_latent, noise, self.context, self.tr_params)
-        else:
-            out_latent = self._denoise_with_lead(ref_latent, lead_latent, noise, self.context, self.tr_params)
+        out_latent = self._denoise_jit(ref_latent, lead_latent, lead_strength, noise, self.context, self.tr_params)
 
         tile_lat = (self.vae_tile_frames - 1) // 8 + 1 if self.vae_tile_frames > 0 else 0
-        decoded_rgb = self.vae.decode(out_latent, temporal_tile_latents=tile_lat)  # (1, M, H, W, 3) in [0, 1]
-        decoded_rgb = jax.block_until_ready(decoded_rgb)
+        out_bgr_full, is_finite = self.vae.decode_bgr_u8(out_latent, temporal_tile_latents=tile_lat)
 
-        if not bool(jnp.all(jnp.isfinite(decoded_rgb[:, :n]))):
+        if not is_finite:
             raise RuntimeError("TPU kiyo-ltx produced non-finite (NaN/Inf) values")
 
-        out_rgb_u8 = np.asarray(
-            jnp.clip(decoded_rgb[0, :n] * 255.0 + 0.5, 0.0, 255.0).astype(jnp.uint8)
-        )
-        out_bgr = np.ascontiguousarray(out_rgb_u8[..., ::-1])
+        out_bgr = np.ascontiguousarray(out_bgr_full[0, :n])
         logger.debug("TPU LTX clip %d frames (bucket %d, %dx%d): %.2f s", n, m, w, h, time.time() - t0)
         return out_bgr
