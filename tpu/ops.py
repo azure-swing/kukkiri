@@ -140,21 +140,47 @@ def quantized_linear(
         )
         y = (y_i32.astype(jnp.float32) * act_scale * weight_scale.astype(jnp.float32)).astype(x.dtype)
     else:
-        w = weight_i8.astype(x.dtype) * weight_scale.astype(x.dtype)
+        # Post-multiply per-output-channel FP32 weight_scale after dot_general so XLA can fuse
+        # int8->bf16 weight dequantization on TPU MXU without losing scale precision to BF16.
         y = lax.dot_general(
             x,
-            w,
+            weight_i8.astype(x.dtype),
             dimension_numbers=(((x.ndim - 1,), (0,)), ((), ())),
             preferred_element_type=jnp.float32,
-        ).astype(x.dtype)
+        )
+        y = (y * weight_scale.astype(jnp.float32)).astype(x.dtype)
     if bias is not None:
         y = y + bias.astype(x.dtype)
     return y
 
 
 # ---------------------------------------------------------------------------
-# Scaled Dot-Product Attention (TPU Fused Flash / XLA SDPA)
+# Scaled Dot-Product Attention (Pallas TPU FlashAttention + XLA Fallback)
 # ---------------------------------------------------------------------------
+
+
+def _pallas_tpu_flash_attention(q: jax.Array, k: jax.Array, v: jax.Array, scale: float) -> jax.Array | None:
+    """Dispatch to Pallas TPU FlashAttention (O(T) memory) when running on TPU with compatible shapes."""
+    if jax.default_backend() != "tpu":
+        return None
+    q_len, k_len, head_dim = q.shape[1], k.shape[1], q.shape[-1]
+    if head_dim != 128 or q_len < 128 or k_len < 128 or (q_len % 128) != 0 or (k_len % 128) != 0:
+        return None
+    try:
+        from jax.experimental.pallas.ops.tpu.flash_attention import BlockSizes, flash_attention
+    except Exception:
+        return None
+
+    bq = next((b for b in (512, 256, 128) if q_len % b == 0), 128)
+    bk = next((b for b in (512, 256, 128) if k_len % b == 0), 128)
+    block_sizes = BlockSizes(block_q=bq, block_k_major=bk, block_k=bk, block_b=1)
+
+    # Pallas TPU flash_attention expects [B, H, T, D]
+    q_t = jnp.transpose(q, (0, 2, 1, 3))
+    k_t = jnp.transpose(k, (0, 2, 1, 3))
+    v_t = jnp.transpose(v, (0, 2, 1, 3))
+    out_t = flash_attention(q_t, k_t, v_t, causal=False, sm_scale=scale, block_sizes=block_sizes)
+    return jnp.transpose(out_t, (0, 2, 1, 3)).astype(q.dtype)
 
 
 def sdpa(
@@ -165,12 +191,20 @@ def sdpa(
 ) -> jax.Array:
     """Scaled dot-product attention for (B, T, H, D) tensors.
 
-    Uses ``jax.nn.dot_product_attention`` which dispatches to XLA's fused flash
-    attention kernel on TPU v6e without materializing the O(T^2) score matrix.
-    Falls back cleanly on CPU/GPU or arbitrary head dims.
+    On TPU with compatible shapes (head_dim=128, seq_len multiple of 128, no bias),
+    dispatches to Pallas TPU FlashAttention so the O(T^2) score matrix (~5.7 GB for
+    97-frame LTX clips) is never materialized in HBM. Falls back cleanly to
+    ``jax.nn.dot_product_attention`` or FP32-softmax einsum otherwise.
     """
     head_dim = q.shape[-1]
     scale = 1.0 / math.sqrt(head_dim)
+    if bias is None:
+        try:
+            pallas_out = _pallas_tpu_flash_attention(q, k, v, scale)
+            if pallas_out is not None:
+                return pallas_out
+        except Exception as e:
+            logger.debug("Pallas TPU flash_attention unavailable for shape %s: %s", q.shape, e)
     if hasattr(jax.nn, "dot_product_attention"):
         try:
             return jax.nn.dot_product_attention(
@@ -421,8 +455,9 @@ def deform_conv2d_nhwc(
     )
     sampled = sampled * msk[..., None]  # (N, H_out, W_out, G, K, C_per_g)
     # Reorder to match weight layout (C_out, G, C_per_g, K) -> flatten (G * C_per_g * K)
-    cols = jnp.transpose(sampled, (0, 1, 2, 3, 5, 4)).reshape(n, h_out, w_out, c_in * k_area)
-    w_mat = weight_oihw.reshape(c_out, c_in * k_area).T.astype(jnp.float32)
+    # Cast inputs to x.dtype (BF16 on TPU) with FP32 accumulation so matmul runs on the BF16 MXU.
+    cols = jnp.transpose(sampled, (0, 1, 2, 3, 5, 4)).reshape(n, h_out, w_out, c_in * k_area).astype(x.dtype)
+    w_mat = weight_oihw.reshape(c_out, c_in * k_area).T.astype(x.dtype)
     out = lax.dot_general(
         cols,
         w_mat,

@@ -10,7 +10,7 @@ Faithfully integrates the entire kukkiri processing stack around our pure JAX mo
 4. Pure NumPy/OpenCV crop extraction, seam crossfading, Gaussian local-mean color matching
    (eliminates boundary tint shifts), feathered alpha blending, and optional ``--patch`` output.
 5. Streaming FFmpeg encoding + ``LiveMuxer`` audio/subtitle preservation + optional HLS ``--live``.
-6. Full-frame LTX mode (``--full-frame``) and automatic multi-chip TPU sharding when >1 chip is available.
+6. Full-frame LTX mode (``--full-frame``) and single-chip TPU execution serialization to avoid HBM peak overlap.
 """
 
 from __future__ import annotations
@@ -20,9 +20,11 @@ import os
 import queue
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+import types
 from dataclasses import asdict, dataclass, field
 from itertools import accumulate
 from pathlib import Path
@@ -36,22 +38,37 @@ from kukkiri.errors import FFmpegError, SourceTruncated
 from kukkiri.geometry import (
     CLIP,
     LEAD,
+    MOSAIC_EDGE_RATIO,
+    MOSAIC_EDGE_REPEAT,
     SEAM,
     ClipCanvas,
     blend_mask,
     build_clip_canvas,
     clip_window,
     keep_lead,
-    looks_mosaic,
     mosaic_block,
     seam_weights,
 )
-from kukkiri.tracker import FACE_LABEL, GappedTracker, Track, is_face_track
 from kukkiri.video_io import frame_repeats, probe
 from kukkiri.weights import is_ltx
 from tpu.basicvsrpp_jax import JaxVideoRestorer
-from tpu.detector_jax import DetectorBackend, JaxMosaicDetector
+from tpu.detector_jax import Detection, DetectorBackend, JaxMosaicDetector
 from tpu.ltx_restorer import JaxLtxRestorer
+
+try:
+    from kukkiri.tracker import FACE_LABEL, GappedTracker, Track, is_face_track
+except ModuleNotFoundError as _e:
+    if _e.name != "torch":
+        raise
+    # kukkiri.tracker only uses Detection (from kukkiri.detector -> trt_compat -> torch).
+    # Provide a temporary Detection shim during import so tpu.pipeline stays 100% zero-PyTorch.
+    _det_shim = types.ModuleType("kukkiri.detector")
+    _det_shim.Detection = Detection  # type: ignore[attr-defined]
+    sys.modules["kukkiri.detector"] = _det_shim
+    try:
+        from kukkiri.tracker import FACE_LABEL, GappedTracker, Track, is_face_track
+    finally:
+        sys.modules.pop("kukkiri.detector", None)
 from tpu.ops import QuantMode
 from tpu.runtime import (
     DEFAULT_LTX_FRAME_BUCKETS,
@@ -155,6 +172,82 @@ class TpuRestoreResult:
 # ---------------------------------------------------------------------------
 # Pure NumPy / OpenCV Canvas, Seam Lead, Local-Mean Color Match & Blending
 # ---------------------------------------------------------------------------
+
+
+def _looks_mosaic_np(frame: np.ndarray | None, grid_mask: np.ndarray) -> bool:
+    """Zero-PyTorch NumPy equivalent of ``kukkiri.geometry.looks_mosaic``."""
+    if frame is None or not grid_mask.any():
+        return False
+    ys, xs = np.nonzero(grid_mask)
+    gh, gw = grid_mask.shape
+    h, w = frame.shape[:2]
+    y0, y1 = int(ys.min()) * h // gh, (int(ys.max()) + 1) * h // gh
+    x0, x1 = int(xs.min()) * w // gw, (int(xs.max()) + 1) * w // gw
+    b = mosaic_block(h)
+    if y1 - y0 < 3 * b or x1 - x0 < 3 * b:
+        return False
+    g = frame[y0:y1, x0:x1].astype(np.float32).mean(axis=-1)
+    rows = (np.arange(y0, y1) * gh // h)[:, None]
+    cols = (np.arange(x0, x1) * gw // w)[None, :]
+    sel = grid_mask[rows, cols]
+    ratios, repeats, hits = [], [], []
+    for ax in (1, 0):
+        d = np.abs(np.diff(g, axis=ax))
+        s = sel[:, 1:] & sel[:, :-1] if ax == 1 else sel[1:] & sel[:-1]
+        cnt = s.sum(axis=1 - ax)
+        prof = (d * s).sum(axis=1 - ax) / np.maximum(cnt, 1)
+        prof = prof[cnt > 0]
+        best_ratio = best_repeat = 0.0
+        best_hits = 0
+        for p in (b - 1, b, b + 1):
+            n = len(prof) // p
+            if n < 3:
+                continue
+            ch = prof[: n * p].reshape(n, p)
+            mean = ch.mean(0)
+            ph = int(np.argmax(mean))
+            best_ratio = max(best_ratio, float(mean[ph] / (np.median(mean) + 1e-3)))
+            near = ch[:, max(ph - 1, 0) : ph + 2].max(1)
+            step = near >= 3 * np.median(ch, axis=1) + 1
+            best_repeat = max(best_repeat, float(step.mean()))
+            best_hits = max(best_hits, int(step.sum()))
+        ratios.append(best_ratio)
+        repeats.append(best_repeat)
+        hits.append(best_hits)
+    return (
+        sum(ratios) / 2 >= MOSAIC_EDGE_RATIO
+        and sum(repeats) / 2 >= MOSAIC_EDGE_REPEAT
+        and min(hits) >= 1
+        and sum(hits) >= 3
+    )
+
+
+def _make_tpu_patch_writer(path: Path, width: int, height: int, fps: float, meta: dict, ffmpeg: str = "ffmpeg"):
+    """Zero-PyTorch ``PatchWriter`` operating directly on NumPy ``layer['color']`` / ``layer['alpha']``."""
+    from kukkiri.patch import ALPHA_MIN, PatchWriter
+
+    class _TpuPatchWriter(PatchWriter):
+        def write(self, layer: dict, times: int = 1) -> None:
+            self.frames += 1
+            if times <= 0:
+                return
+            data = self._empty
+            if layer:
+                a = np.asarray(layer["alpha"], dtype=np.float32)  # (1, H, W)
+                c = np.asarray(layer["color"], dtype=np.float32)  # (3, H, W)
+                bgra = np.concatenate([c / np.maximum(a, ALPHA_MIN), a * 255.0], axis=0)
+                bgra = np.clip(np.round(bgra), 0.0, 255.0)
+                bgra = np.where(a >= ALPHA_MIN, bgra, 0.0).astype(np.uint8)
+                bgra = np.ascontiguousarray(bgra.transpose(1, 2, 0))
+                data = bgra.data
+            try:
+                for _ in range(times):
+                    self._p.stdin.write(data)
+            except OSError:
+                raise FFmpegError(self._errors()) from None
+            self.n += times
+
+    return _TpuPatchWriter(path, width, height, fps, meta, ffmpeg=ffmpeg)
 
 
 def _cut_flags_np(batch: list[np.ndarray], prev_hist: np.ndarray | None, cut_tv: float) -> tuple[list[bool], np.ndarray]:
@@ -626,6 +719,7 @@ def _restore_once(
                 wdir,
                 dtype=dtype,
                 buckets=config.vsr_buckets,
+                static_batch=config.vsr_batch,
                 ltx=ltx,
                 ltx_min_size=config.ltx_min_size,
             )
@@ -697,9 +791,9 @@ def _restore_once(
     patcher = None
     if patch and not is_section and not scale_to and not config.full_frame:
         from kukkiri import __version__
-        from kukkiri.patch import FFMPEG_READER, PatchWriter, identity, pack_repeats
+        from kukkiri.patch import FFMPEG_READER, identity, pack_repeats
 
-        patcher = PatchWriter(
+        patcher = _make_tpu_patch_writer(
             patch,
             frames.hw[1],
             frames.hw[0],
@@ -757,6 +851,13 @@ def _restore_once(
             touched = set(range(pstats["n_frames"]))
         else:
             source = _JobSource(max(len(frames), n_frames, 1), maxsize=256)
+            # On a single TPU chip, serialize JAX detector and JAX restorer calls so peak HBM
+            # activations (RF-DETR batch=32 + LTX-2.5) never overlap simultaneously.
+            tpu_lock = (
+                threading.Lock()
+                if getattr(det, "backend_used", None) == "jax" and getattr(dev_info, "device_count", 1) <= 1
+                else None
+            )
 
             def _produce() -> None:
                 bq: queue.Queue = queue.Queue(maxsize=4)
@@ -779,7 +880,7 @@ def _restore_once(
                 is_face: dict[int, bool] = {}
                 begun: set[int] = set()
                 recent: dict[int, np.ndarray] = {}
-                tk.mosaic_at = lambda f_idx, cells: looks_mosaic(recent.get(f_idx), cells)
+                tk.mosaic_at = lambda f_idx, cells: _looks_mosaic_np(recent.get(f_idx), cells)
 
                 def _face(tr: Track) -> bool:
                     if tr.track_id not in is_face:
@@ -824,7 +925,11 @@ def _restore_once(
                             with source.lock:
                                 source.pending = np.concatenate([source.pending, np.zeros(extra, np.int32)])
                         cuts, prev_hist = _cut_flags_np(batch, prev_hist, config.cut_tv)
-                        per_frame = det.detect_frames(batch, batch_size=config.detect_batch)
+                        if tpu_lock is not None:
+                            with tpu_lock:
+                                per_frame = det.detect_frames(batch, batch_size=config.detect_batch)
+                        else:
+                            per_frame = det.detect_frames(batch, batch_size=config.detect_batch)
                         for frame, cut, dets in zip(batch, cuts, per_frame):
                             dets = [d for d in dets if d.label in (MOSAIC_LABEL, FACE_LABEL)]
                             if cut and fi > 0:
@@ -867,6 +972,7 @@ def _restore_once(
                 vsr_batch=config.vsr_batch,
                 max_ahead=max(window, frames.max_window // 2),
                 layer_sink=layer_sink if patcher else None,
+                tpu_lock=tpu_lock,
             )
             producer.join()
 
@@ -938,6 +1044,7 @@ def _consume_stream_tpu(
     vsr_batch: int,
     max_ahead: int,
     layer_sink=None,
+    tpu_lock: threading.Lock | None = None,
 ) -> set[int]:
     """Consume mosaic restoration jobs on TPU while overlapping blending & FFmpeg encoding."""
     frame_hw = frames.hw
@@ -949,10 +1056,12 @@ def _consume_stream_tpu(
 
     def flush() -> None:
         nonlocal nxt
-        while nxt < source.frontier and nxt < len(source.pending) and source.pending[nxt] == 0:
-            f = frames[nxt]
+        while True:
             with source.lock:
+                if not (nxt < source.frontier and nxt < len(source.pending) and source.pending[nxt] == 0):
+                    break
                 trs = source.by_frame.pop(nxt, ())
+            f = frames[nxt]
             layer = {} if layer_sink else None
             if trs and _blend_frame_np(
                 nxt,
@@ -1013,7 +1122,11 @@ def _consume_stream_tpu(
             for k in small_idxs:
                 _, tr, sp, _ = group[k]
                 ccs[k] = build_clip_canvas(tr, sp, frames, CANVAS_SIZE)
-            res = vsr.restore_canvases([ccs[k].crops for k in small_idxs])
+            if tpu_lock is not None:
+                with tpu_lock:
+                    res = vsr.restore_canvases([ccs[k].crops for k in small_idxs])
+            else:
+                res = vsr.restore_canvases([ccs[k].crops for k in small_idxs])
             for k, r in zip(small_idxs, res):
                 outs[k] = r
                 leads.pop((group[k][1].track_id, group[k][2][0]), None)
@@ -1024,7 +1137,11 @@ def _consume_stream_tpu(
             prev = leads.pop((tr.track_id, sp[0]), None)
             ccs[k] = build_fixed_canvas_np(tr, sp, frames, ltx.canvas)
             lead = lead_canvas_np(prev, ccs[k], frames, ltx.canvas) if prev else None
-            outs[k] = ltx.restore_clip(tr, sp, ccs[k], lead)
+            if tpu_lock is not None:
+                with tpu_lock:
+                    outs[k] = ltx.restore_clip(tr, sp, ccs[k], lead)
+            else:
+                outs[k] = ltx.restore_clip(tr, sp, ccs[k], lead)
             if wts.get(sp[-1], 1.0) < 1.0:
                 leads[(tr.track_id, sp[-1] - SEAM + 1)] = keep_lead(ccs[k], outs[k])
 

@@ -51,7 +51,7 @@ REORDERED = 2
 
 def output_size(height: int, width: int, max_pixels: int | None) -> tuple[int, int] | None:
     """Compute even-aligned target ``(height, width)`` when scaling is needed."""
-    f = (1920 * 1080 / (height * width)) ** 0.5 if max_pixels and height * width > max_pixels else 1.0
+    f = (max_pixels / (height * width)) ** 0.5 if max_pixels and height * width > max_pixels else 1.0
     f = min(f, ENCODE_MAX_SIDE / max(height, width, 1))
     if f >= 1.0:
         return None

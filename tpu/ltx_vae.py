@@ -484,6 +484,20 @@ class JaxLtxVae:
         self.dtype = dtype
         self._encode_jit = jax.jit(lambda v, p: vae_encode_ndhwc(v, p, self.cfg))
         self._decode_jit = jax.jit(lambda z, p: vae_decode_ndhwc(z, p, self.cfg))
+        self._encode_bgr_u8_jit = jax.jit(self._encode_bgr_u8_fn)
+        self._decode_bgr_u8_jit = jax.jit(self._decode_bgr_u8_fn)
+
+    def _encode_bgr_u8_fn(self, video_bgr_u8: jax.Array, params: dict[str, Any]) -> jax.Array:
+        # Fuse BGR->RGB and [-1, 1] scaling inside XLA so only uint8 crosses Host->TPU (4x less PCIe traffic).
+        x_rgb = (video_bgr_u8[..., ::-1].astype(jnp.float32) * (1.0 / 127.5) - 1.0).astype(self.dtype)
+        return vae_encode_ndhwc(x_rgb, params, self.cfg)
+
+    def _decode_bgr_u8_fn(self, latents_ndhwc: jax.Array, params: dict[str, Any]) -> tuple[jax.Array, jax.Array]:
+        # Fuse finite check, [0, 255] uint8 quantization, and RGB->BGR inside XLA (4x less TPU->Host traffic).
+        vid = vae_decode_ndhwc(latents_ndhwc.astype(self.dtype), params, self.cfg).astype(jnp.float32)
+        is_finite = jnp.all(jnp.isfinite(vid))
+        bgr_u8 = jnp.clip((vid + 1.0) * 127.5 + 0.5, 0.0, 255.0).astype(jnp.uint8)[..., ::-1]
+        return bgr_u8, is_finite
 
     def encode(self, video_ndhwc: jax.Array, temporal_tile_frames: int = 0) -> jax.Array:
         """Encode ``(B, F, H, W, 3)`` video in ``[-1, 1]`` into ``(B, F', H', W', 128)`` latents."""
@@ -492,6 +506,18 @@ class JaxLtxVae:
         if temporal_tile_frames <= 0 or f <= temporal_tile_frames:
             return self._encode_jit(x, self.params)
         return self._tiled_encode_temporal(x, tile_frames=temporal_tile_frames, overlap_frames=16)
+
+    def encode_bgr_u8(self, video_bgr_u8: np.ndarray | jax.Array, temporal_tile_frames: int = 0) -> jax.Array:
+        """Encode ``(B, F, H, W, 3)`` BGR uint8 video directly on TPU without FP32 host transfer."""
+        f = int(video_bgr_u8.shape[1])
+        if temporal_tile_frames <= 0 or f <= temporal_tile_frames:
+            return self._encode_bgr_u8_jit(jnp.asarray(video_bgr_u8, dtype=jnp.uint8), self.params)
+        return self._tiled_encode_temporal(
+            video_bgr_u8,
+            tile_frames=temporal_tile_frames,
+            overlap_frames=16,
+            is_bgr_u8=True,
+        )
 
     def decode(self, latents_ndhwc: jax.Array, temporal_tile_latents: int = 0) -> jax.Array:
         """Decode ``(B, F', H', W', 128)`` latents into ``(B, F, H, W, 3)`` RGB video in ``[0, 1]``."""
@@ -503,11 +529,38 @@ class JaxLtxVae:
             vid = self._tiled_decode_temporal(z, tile_latents=temporal_tile_latents, overlap_latents=2)
         return (vid.astype(jnp.float32) + 1.0) * 0.5
 
-    def _tiled_encode_temporal(self, x: jax.Array, tile_frames: int, overlap_frames: int) -> jax.Array:
+    def decode_bgr_u8(
+        self,
+        latents_ndhwc: jax.Array,
+        temporal_tile_latents: int = 0,
+    ) -> tuple[np.ndarray, bool]:
+        """Decode ``(B, F', H', W', 128)`` latents directly into ``(B, F, H, W, 3)`` BGR uint8 + finiteness flag."""
+        z = latents_ndhwc.astype(self.dtype)
+        f_lat = z.shape[1]
+        if temporal_tile_latents <= 0 or f_lat <= temporal_tile_latents:
+            bgr_u8, is_finite = self._decode_bgr_u8_jit(z, self.params)
+            bgr_u8, is_finite = jax.block_until_ready((bgr_u8, is_finite))
+            return np.asarray(bgr_u8, dtype=np.uint8), bool(is_finite)
+        vid = self._tiled_decode_temporal(z, tile_latents=temporal_tile_latents, overlap_latents=2)
+        vid_np = np.asarray(vid.astype(jnp.float32))
+        is_finite_val = bool(np.all(np.isfinite(vid_np)))
+        bgr_np = np.clip((vid_np + 1.0) * 127.5 + 0.5, 0.0, 255.0).astype(np.uint8)[..., ::-1]
+        return np.ascontiguousarray(bgr_np), is_finite_val
+
+    def _tiled_encode_temporal(
+        self,
+        x: np.ndarray | jax.Array,
+        tile_frames: int,
+        overlap_frames: int,
+        *,
+        is_bgr_u8: bool = False,
+    ) -> jax.Array:
         b, f, h, w, _ = x.shape
         f_lat = (f - 1) // 8 + 1
         tile_lat = max(3, (tile_frames - 1) // 8 + 1)
         ov_lat = max(2, overlap_frames // 8)
+        if ov_lat >= tile_lat:
+            ov_lat = max(1, tile_lat - 1)
         step = max(1, tile_lat - ov_lat)
 
         acc = np.zeros((b, f_lat, h // 32, w // 32, self.cfg.latent_channels), dtype=np.float32)
@@ -519,17 +572,33 @@ class JaxLtxVae:
 
         for idx, s_lat in enumerate(starts):
             e_lat = min(f_lat, s_lat + tile_lat)
-            s_px = 0 if s_lat == 0 else (s_lat - 1) * 8 + 1
+            # Causal 3D VAE requires 8*K + 1 pixel frames per tile.
+            # Latent 0 covers frame 0; latent k>=1 covers frames [8k-7 .. 8k].
+            # Slicing [s_lat*8 : (e_lat-1)*8 + 1] yields exactly (e_lat - s_lat - 1)*8 + 1 frames,
+            # where tile latents 1..(e_lat - s_lat - 1) align 1-to-1 with global latents (s_lat+1)..(e_lat-1).
+            s_px = s_lat * 8
             e_px = (e_lat - 1) * 8 + 1
-            z_tile = np.asarray(self._encode_jit(x[:, s_px:e_px], self.params).astype(jnp.float32))
+            tile_in = x[:, s_px:e_px]
+            if is_bgr_u8:
+                z_tile = np.asarray(
+                    self._encode_bgr_u8_jit(jnp.asarray(tile_in, dtype=jnp.uint8), self.params).astype(jnp.float32)
+                )
+            else:
+                z_tile = np.asarray(self._encode_jit(tile_in, self.params).astype(jnp.float32))
             t_len = z_tile.shape[1]
             ramp = np.ones((t_len,), dtype=np.float32)
-            if idx > 0 and ov_lat > 0:
-                r = min(ov_lat, t_len)
-                ramp[:r] = np.linspace(0.0, 1.0, r + 2, dtype=np.float32)[1:-1]
-            if idx + 1 < len(starts) and ov_lat > 0:
-                r = min(ov_lat, t_len)
-                ramp[-r:] = np.minimum(ramp[-r:], np.linspace(1.0, 0.0, r + 2, dtype=np.float32)[1:-1])
+            if idx > 0:
+                prev_e = min(f_lat, starts[idx - 1] + tile_lat)
+                prev_ov = min(t_len, max(1, prev_e - s_lat))
+                # Tile latent 0 only saw 1 frame (s_lat*8); zero its weight so the previous tile owns it cleanly.
+                ramp[:prev_ov] = np.linspace(0.0, 1.0, prev_ov + 1, dtype=np.float32)[:-1]
+            if idx + 1 < len(starts):
+                next_s = starts[idx + 1]
+                next_ov = min(t_len, max(1, e_lat - next_s))
+                ramp[-next_ov:] = np.minimum(
+                    ramp[-next_ov:],
+                    np.linspace(1.0, 0.0, next_ov + 1, dtype=np.float32)[:-1],
+                )
             acc[:, s_lat:e_lat] += z_tile * ramp[None, :, None, None, None]
             wgt[:, s_lat:e_lat] += ramp[None, :, None, None, None]
 
@@ -538,6 +607,8 @@ class JaxLtxVae:
     def _tiled_decode_temporal(self, z: jax.Array, tile_latents: int, overlap_latents: int) -> jax.Array:
         b, f_lat, h_lat, w_lat, _ = z.shape
         f_out = (f_lat - 1) * 8 + 1
+        tile_latents = max(3, tile_latents)
+        overlap_latents = max(2, min(overlap_latents, tile_latents - 1))
         step = max(1, tile_latents - overlap_latents)
 
         acc = np.zeros((b, f_out, h_lat * 32, w_lat * 32, 3), dtype=np.float32)
@@ -550,23 +621,27 @@ class JaxLtxVae:
         for idx, s_lat in enumerate(starts):
             e_lat = min(f_lat, s_lat + tile_latents)
             v_tile = np.asarray(self._decode_jit(z[:, s_lat:e_lat], self.params).astype(jnp.float32))
-            if s_lat == 0:
-                s_px = 0
-                v_use = v_tile
-            else:
-                # Causal frame 0 in non-zero tile corresponds to 1 frame instead of 8; trim overlap head
-                s_px = s_lat * 8 - 7
-                v_use = v_tile
-            t_len = min(v_use.shape[1], f_out - s_px)
-            v_use = v_use[:, :t_len]
-            ov_px = overlap_latents * 8
+            # Causal decode of z[:, s_lat:e_lat] produces (e_lat - s_lat - 1)*8 + 1 frames:
+            # frame 0 is causal latent s_lat (global pixel s_lat*8), frames 1..8 are latent s_lat+1
+            # (global pixels s_lat*8 + 1 .. (s_lat+1)*8), ..., ending at global pixel (e_lat - 1)*8.
+            s_px = s_lat * 8
+            t_len = min(v_tile.shape[1], f_out - s_px)
+            v_use = v_tile[:, :t_len]
             ramp = np.ones((t_len,), dtype=np.float32)
-            if idx > 0 and ov_px > 0:
-                r = min(ov_px, t_len)
-                ramp[:r] = np.linspace(0.0, 1.0, r + 2, dtype=np.float32)[1:-1]
-            if idx + 1 < len(starts) and ov_px > 0:
-                r = min(ov_px, t_len)
-                ramp[-r:] = np.minimum(ramp[-r:], np.linspace(1.0, 0.0, r + 2, dtype=np.float32)[1:-1])
+            if idx > 0:
+                prev_e = min(f_lat, starts[idx - 1] + tile_latents)
+                prev_e_px = (prev_e - 1) * 8 + 1
+                prev_ov_px = min(t_len, max(1, prev_e_px - s_px))
+                # Frame 0 of non-first tile is causal boundary; start ramp at 0.0 so previous tile owns it.
+                ramp[:prev_ov_px] = np.linspace(0.0, 1.0, prev_ov_px + 1, dtype=np.float32)[:-1]
+            if idx + 1 < len(starts):
+                next_s_px = starts[idx + 1] * 8
+                cur_e_px = s_px + t_len
+                next_ov_px = min(t_len, max(1, cur_e_px - next_s_px))
+                ramp[-next_ov_px:] = np.minimum(
+                    ramp[-next_ov_px:],
+                    np.linspace(1.0, 0.0, next_ov_px + 1, dtype=np.float32)[:-1],
+                )
             acc[:, s_px : s_px + t_len] += v_use * ramp[None, :, None, None, None]
             wgt[:, s_px : s_px + t_len] += ramp[None, :, None, None, None]
 
