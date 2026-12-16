@@ -53,7 +53,7 @@ from kukkiri.video_io import frame_repeats, probe
 from kukkiri.weights import is_ltx
 from tpu.basicvsrpp_jax import JaxVideoRestorer
 from tpu.detector_jax import Detection, DetectorBackend, JaxMosaicDetector
-from tpu.ltx_restorer import JaxLtxRestorer
+from tpu.ltx_restorer import JaxLtxRestorer, pad_len
 
 try:
     from kukkiri.tracker import FACE_LABEL, GappedTracker, Track, is_face_track
@@ -681,12 +681,16 @@ def _restore_once(
     if config.full_frame:
         if not use_ltx:
             raise ValueError("--full-frame requires a kiyo-ltx model (e.g. kiyo-ltx-v1.1)")
+        # Multi-clip full-frame videos snap the final shorter clip to pad_len(CLIP)=97 so XLA
+        # never triggers a second 48-layer DiT compilation just for the tail clip.
+        n_frames_est = -(-n_frames_raw // stride) if n_frames_raw > 0 else 0
+        ff_buckets = (pad_len(CLIP),) if (config.ltx_buckets and (n_frames_est == 0 or n_frames_est > CLIP)) else ()
         ltx = ltx_restorer or JaxLtxRestorer(
             wdir,
             version=version,
             strength=config.ltx_strength,
             quant_mode=config.quant_mode,
-            buckets=(),  # full-frame uses video dimensions directly
+            buckets=ff_buckets,
             dtype=dtype,
             vae_tile_frames=config.vae_tile_frames or 40,
         )

@@ -20,7 +20,7 @@ import numpy as np
 
 from kukkiri.geometry import CLIP, LEAD
 from kukkiri.weights import adapter_extra, lora_path, ltx_paths
-from tpu.ltx_transformer import LtxTransformerConfig, load_ltx_transformer_params, x0_predict
+from tpu.ltx_transformer import LtxTransformerConfig, load_ltx_transformer_params, precompute_rope_freqs, x0_predict
 from tpu.ltx_vae import JaxLtxVae
 from tpu.ops import QuantMode
 from tpu.runtime import DEFAULT_LTX_FRAME_BUCKETS, preferred_compute_dtype, select_bucket
@@ -86,7 +86,7 @@ def _denoise_core(
     ref_latent_ndhwc: jax.Array,
     lead_latent_ndhwc: jax.Array,
     lead_strength: jax.Array,
-    noise_tokens: jax.Array,
+    rng_key: jax.Array,
     context: jax.Array,
     params: dict,
     cfg: LtxTransformerConfig,
@@ -96,8 +96,9 @@ def _denoise_core(
 
     Uses a single static graph for both no-lead (``lead_strength=0.0``) and with-lead
     (``lead_strength=0.85``) clips, scans the Euler steps via ``jax.lax.scan`` (4x fewer
-    compiled 48-block scan bodies per bucket), and passes compact 3-segment AdaLN
-    timesteps (~220 KB instead of 490 MB).
+    compiled 48-block scan bodies per bucket), precomputes FP32 3D RoPE once on the
+    half-length target grid and mirrors it for reference tokens, generates initial noise
+    inside XLA, and passes compact 3-segment AdaLN timesteps (~220 KB instead of 490 MB).
     """
     b, f_lat, h_lat, w_lat, c = ref_latent_ndhwc.shape
     dtype = ref_latent_ndhwc.dtype
@@ -108,6 +109,13 @@ def _denoise_core(
     lead_tokens = _patchify_latent_ndhwc(lead_latent_ndhwc)  # (B, n_lead, C)
     n_lead = lead_tokens.shape[1]
     pos_single = _video_positions_jax(b, f_lat, h_lat, w_lat, fps=FPS, causal_fix=True)
+
+    # Precompute FP32 3D RoPE once on pos_single and mirror across [target, ref] (4x less trig work)
+    cos_single, sin_single = precompute_rope_freqs(pos_single, cfg, jnp.float32)
+    pe = (
+        jnp.concatenate([cos_single, cos_single], axis=1),
+        jnp.concatenate([sin_single, sin_single], axis=1),
+    )
 
     # Target initial clean latent & denoise mask
     lead_str_f32 = lead_strength.astype(jnp.float32)
@@ -130,10 +138,11 @@ def _denoise_core(
     is_lead = jnp.broadcast_to((tok_idx < n_lead)[None, :, None], (b, 2 * n_tgt, 1))
     is_ref = jnp.broadcast_to((tok_idx >= n_tgt)[None, :, None], (b, 2 * n_tgt, 1))
 
-    # GaussianNoiser(noise_scale=1.0): lerp(clean, noise, denoise_mask)
+    # Generate Gaussian noise inside XLA (zero eager host dispatch) and lerp(clean, noise, denoise_mask)
+    noise_tokens = jax.random.normal(rng_key, (b, 2 * n_tgt, c), dtype=jnp.float32)
     latent = (
         clean_latent.astype(jnp.float32) * (1.0 - denoise_mask)
-        + noise_tokens.astype(jnp.float32) * denoise_mask
+        + noise_tokens * denoise_mask
     ).astype(dtype)
 
     # Scan distilled Euler steps via jax.lax.scan: SIGMAS = (1.0, 0.725, 0.0)
@@ -162,6 +171,7 @@ def _denoise_core(
             cfg,
             quant_mode=quant_mode,
             ts_segments=(ts_values_3, is_lead, is_ref),
+            pe=pe,
         )
         # post_process_latent: clamp conditioned positions back to clean_latent
         denoised = (
@@ -228,11 +238,14 @@ class JaxLtxRestorer:
 
         # Single unified JIT graph handles both no-lead (lead_strength=0.0) and with-lead (0.85)
         self._denoise_jit = jax.jit(
-            lambda ref, lead, lstr, noise, ctx, p: _denoise_core(
-                ref, lead, lstr, noise, ctx, p, self.cfg, self.quant_mode
+            lambda ref, lead, lstr, rkey, ctx, p: _denoise_core(
+                ref, lead, lstr, rkey, ctx, p, self.cfg, self.quant_mode
             )
         )
         self._rng_key = jax.random.PRNGKey(SEED)
+        self._lead_strength_zero = jnp.float32(0.0)
+        self._lead_strength_active = jnp.float32(LEAD_STRENGTH)
+        self._zero_lead_cache: dict[tuple[int, int, int, int, int], jax.Array] = {}
 
     def warm(self, n_frames: int = CLIP) -> None:
         """Pre-compile the primary clip bucket (unified graph + lead VAE encoder)."""
@@ -259,9 +272,9 @@ class JaxLtxRestorer:
         if h % SCALE_HW != 0 or w % SCALE_HW != 0:
             raise ValueError(f"LTX canvas spatial size must be divisible by {SCALE_HW}, got {h}x{w}")
 
-        # Pad to 8k+1, and snap to static bucket for standard 512x512 canvas
+        # Pad to 8k+1, and snap to static bucket whenever buckets are configured (512x512 or --full-frame)
         min_m = pad_len(n)
-        m = select_bucket(min_m, self.buckets) if (h == self.canvas and w == self.canvas and self.buckets) else min_m
+        m = select_bucket(min_m, self.buckets) if self.buckets else min_m
         if m > n:
             pad_frames = np.repeat(x_bgr[-1:], m - n, axis=0)
             x_bgr = np.concatenate([x_bgr, pad_frames], axis=0)
@@ -276,15 +289,16 @@ class JaxLtxRestorer:
             lead_latent = self.vae.encode_bgr_u8(y_bgr[None])
             if lead_latent.shape[1] > lead_f_lat:
                 lead_latent = lead_latent[:, :lead_f_lat]
-            lead_strength = jnp.float32(LEAD_STRENGTH)
+            lead_strength = self._lead_strength_active
         else:
-            lead_latent = jnp.zeros((b, lead_f_lat, h_lat, w_lat, c), dtype=self.dtype)
-            lead_strength = jnp.float32(0.0)
+            zkey = (b, lead_f_lat, h_lat, w_lat, c)
+            lead_latent = self._zero_lead_cache.get(zkey)
+            if lead_latent is None:
+                lead_latent = jnp.zeros(zkey, dtype=self.dtype)
+                self._zero_lead_cache[zkey] = lead_latent
+            lead_strength = self._lead_strength_zero
 
-        n_total_tokens = 2 * f_lat * h_lat * w_lat
-        noise = jax.random.normal(self._rng_key, (b, n_total_tokens, c), dtype=jnp.float32).astype(self.dtype)
-
-        out_latent = self._denoise_jit(ref_latent, lead_latent, lead_strength, noise, self.context, self.tr_params)
+        out_latent = self._denoise_jit(ref_latent, lead_latent, lead_strength, self._rng_key, self.context, self.tr_params)
 
         tile_lat = (self.vae_tile_frames - 1) // 8 + 1 if self.vae_tile_frames > 0 else 0
         out_bgr_full, is_finite = self.vae.decode_bgr_u8(out_latent, temporal_tile_latents=tile_lat)

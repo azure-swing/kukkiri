@@ -107,6 +107,38 @@ def linear(x: jax.Array, weight: jax.Array, bias: jax.Array | None = None) -> ja
     return y
 
 
+def quantize_activations_i8(x: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """Dynamic per-token symmetric INT8 quantization using reciprocal multiply (no elementwise division)."""
+    x_f32 = x.astype(jnp.float32)
+    max_abs = jnp.maximum(jnp.max(jnp.abs(x_f32), axis=-1, keepdims=True), 1e-8)
+    inv_scale = 127.0 / max_abs
+    act_scale = max_abs * (1.0 / 127.0)
+    q_x = jnp.clip(jnp.round(x_f32 * inv_scale), -127.0, 127.0).astype(jnp.int8)
+    return q_x, act_scale
+
+
+def quantized_linear_prequant(
+    q_x: jax.Array,
+    act_scale: jax.Array,
+    weight_i8: jax.Array,
+    weight_scale: jax.Array,
+    bias: jax.Array | None = None,
+    *,
+    out_dtype: jnp.dtype = jnp.bfloat16,
+) -> jax.Array:
+    """W8A8 linear layer reusing pre-quantized ``(q_x, act_scale)`` across shared projections."""
+    y_i32 = lax.dot_general(
+        q_x,
+        weight_i8,
+        dimension_numbers=(((q_x.ndim - 1,), (0,)), ((), ())),
+        preferred_element_type=jnp.int32,
+    )
+    y = (y_i32.astype(jnp.float32) * act_scale * weight_scale.astype(jnp.float32)).astype(out_dtype)
+    if bias is not None:
+        y = y + bias.astype(out_dtype)
+    return y
+
+
 def quantized_linear(
     x: jax.Array,
     weight_i8: jax.Array,
@@ -126,29 +158,22 @@ def quantized_linear(
               to ``x.dtype`` (BF16 on TPU v6e) inside the XLA fused matmul.
             - ``"w8a8"``: Dynamic per-token INT8 activation quantization + native
               INT8xINT8 -> INT32 dot_general (uses TPU v6e 1836 TOPS INT8 MXU),
-              matching ``kukkiri.ltx.Int8Linear``.
+              matching ``kukkiri.ltx.Int8Linear`` (falls back to W8A16 when token
+              count ``<= 16`` to avoid VPU overhead and precision loss).
     """
-    if mode == "w8a8":
-        x_f32 = x.astype(jnp.float32)
-        act_scale = jnp.maximum(jnp.max(jnp.abs(x_f32), axis=-1, keepdims=True), 1e-8) / 127.0
-        q_x = jnp.clip(jnp.round(x_f32 / act_scale), -127.0, 127.0).astype(jnp.int8)
-        y_i32 = lax.dot_general(
-            q_x,
-            weight_i8,
-            dimension_numbers=(((q_x.ndim - 1,), (0,)), ((), ())),
-            preferred_element_type=jnp.int32,
-        )
-        y = (y_i32.astype(jnp.float32) * act_scale * weight_scale.astype(jnp.float32)).astype(x.dtype)
-    else:
-        # Post-multiply per-output-channel FP32 weight_scale after dot_general so XLA can fuse
-        # int8->bf16 weight dequantization on TPU MXU without losing scale precision to BF16.
-        y = lax.dot_general(
-            x,
-            weight_i8.astype(x.dtype),
-            dimension_numbers=(((x.ndim - 1,), (0,)), ((), ())),
-            preferred_element_type=jnp.float32,
-        )
-        y = (y * weight_scale.astype(jnp.float32)).astype(x.dtype)
+    rows = math.prod(x.shape[:-1])
+    if mode == "w8a8" and rows > 16:
+        q_x, act_scale = quantize_activations_i8(x)
+        return quantized_linear_prequant(q_x, act_scale, weight_i8, weight_scale, bias, out_dtype=x.dtype)
+    # Post-multiply per-output-channel FP32 weight_scale after dot_general so XLA can fuse
+    # int8->bf16 weight dequantization on TPU MXU without losing scale precision to BF16.
+    y = lax.dot_general(
+        x,
+        weight_i8.astype(x.dtype),
+        dimension_numbers=(((x.ndim - 1,), (0,)), ((), ())),
+        preferred_element_type=jnp.float32,
+    )
+    y = (y * weight_scale.astype(jnp.float32)).astype(x.dtype)
     if bias is not None:
         y = y + bias.astype(x.dtype)
     return y
@@ -160,26 +185,58 @@ def quantized_linear(
 
 
 def _pallas_tpu_flash_attention(q: jax.Array, k: jax.Array, v: jax.Array, scale: float) -> jax.Array | None:
-    """Dispatch to Pallas TPU FlashAttention (O(T) memory) when running on TPU with compatible shapes."""
+    """Dispatch to Pallas TPU FlashAttention (O(T) memory) on TPU, padding non-128 lengths with SegmentIds."""
     if jax.default_backend() != "tpu":
         return None
-    q_len, k_len, head_dim = q.shape[1], k.shape[1], q.shape[-1]
-    if head_dim != 128 or q_len < 128 or k_len < 128 or (q_len % 128) != 0 or (k_len % 128) != 0:
+    b, q_len, _, head_dim = q.shape
+    k_len = k.shape[1]
+    if head_dim != 128 or q_len < 128 or k_len < 128:
         return None
     try:
-        from jax.experimental.pallas.ops.tpu.flash_attention import BlockSizes, flash_attention
+        from jax.experimental.pallas.ops.tpu.flash_attention import BlockSizes, SegmentIds, flash_attention
     except Exception:
         return None
 
-    bq = next((b for b in (512, 256, 128) if q_len % b == 0), 128)
-    bk = next((b for b in (512, 256, 128) if k_len % b == 0), 128)
-    block_sizes = BlockSizes(block_q=bq, block_k_major=bk, block_k=bk, block_b=1)
+    # Pallas TPU flash_attention expects [B, H, T, D] with T divisible by 128.
+    # For arbitrary resolutions (e.g. --full-frame 720p/1080p), pad to next multiple of 128
+    # and mask padded KV tokens via SegmentIds (0=real, 1=pad) so they never enter softmax.
+    q_pad = (-q_len) % 128
+    k_pad = (-k_len) % 128
+    q_len_pad = q_len + q_pad
+    k_len_pad = k_len + k_pad
 
-    # Pallas TPU flash_attention expects [B, H, T, D]
     q_t = jnp.transpose(q, (0, 2, 1, 3))
     k_t = jnp.transpose(k, (0, 2, 1, 3))
     v_t = jnp.transpose(v, (0, 2, 1, 3))
-    out_t = flash_attention(q_t, k_t, v_t, causal=False, sm_scale=scale, block_sizes=block_sizes)
+
+    if q_pad > 0:
+        q_t = jnp.pad(q_t, ((0, 0), (0, 0), (0, q_pad), (0, 0)))
+    if k_pad > 0:
+        k_t = jnp.pad(k_t, ((0, 0), (0, 0), (0, k_pad), (0, 0)))
+        v_t = jnp.pad(v_t, ((0, 0), (0, 0), (0, k_pad), (0, 0)))
+        # Keep all Q rows in segment 0 (so even discarded padded Q rows attend to real KVs without NaN),
+        # while padded KV columns sit in segment 1 and are completely masked out.
+        q_seg = jnp.zeros((b, q_len_pad), dtype=jnp.int32)
+        kv_seg = jnp.broadcast_to((jnp.arange(k_len_pad, dtype=jnp.int32) >= k_len).astype(jnp.int32)[None, :], (b, k_len_pad))
+        segment_ids = SegmentIds(q=q_seg, kv=kv_seg)
+    else:
+        segment_ids = None
+
+    bq = next((blk for blk in (512, 256, 128) if q_len_pad % blk == 0), 128)
+    bk = next((blk for blk in (512, 256, 128) if k_len_pad % blk == 0), 128)
+    block_sizes = BlockSizes(block_q=bq, block_k_major=bk, block_k=bk, block_b=1)
+
+    out_t = flash_attention(
+        q_t,
+        k_t,
+        v_t,
+        segment_ids=segment_ids,
+        causal=False,
+        sm_scale=scale,
+        block_sizes=block_sizes,
+    )
+    if q_pad > 0:
+        out_t = out_t[:, :, :q_len, :]
     return jnp.transpose(out_t, (0, 2, 1, 3)).astype(q.dtype)
 
 

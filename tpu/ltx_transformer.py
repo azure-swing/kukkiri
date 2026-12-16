@@ -33,7 +33,9 @@ from tpu.ops import (
     gelu_tanh,
     layer_norm_no_affine,
     linear,
+    quantize_activations_i8,
     quantized_linear,
+    quantized_linear_prequant,
     rms_norm,
     sdpa,
     silu,
@@ -151,7 +153,7 @@ def apply_adaln_single(
 def precompute_rope_freqs(
     positions: jax.Array,
     cfg: LtxTransformerConfig,
-    out_dtype: jnp.dtype,
+    out_dtype: jnp.dtype = jnp.float32,
 ) -> tuple[jax.Array, jax.Array]:
     """Compute 3D RoPE ``(cos, sin)`` matching ``ltx_core.model.transformer.rope.precompute_freqs_cis``.
 
@@ -221,20 +223,24 @@ def apply_rope(
     rope_type: str,
     heads: int,
 ) -> jax.Array:
-    """Apply rotary embedding to ``x`` of shape ``(B, T, inner_dim)``."""
+    """Apply rotary embedding to ``x`` of shape ``(B, T, inner_dim)`` in FP32, casting back to ``x.dtype``."""
     b, t, d = x.shape
+    orig_dtype = x.dtype
+    x_f32 = x.astype(jnp.float32)
+    cos_f32 = cos.astype(jnp.float32)
+    sin_f32 = sin.astype(jnp.float32)
     if rope_type == "split":
         hd = d // heads
-        xh = x.reshape(b, t, heads, 2, hd // 2)
+        xh = x_f32.reshape(b, t, heads, 2, hd // 2)
         x1 = xh[..., 0, :]
         x2 = xh[..., 1, :]
-        o1 = x1 * cos - x2 * sin
-        o2 = x2 * cos + x1 * sin
-        return jnp.concatenate([o1, o2], axis=-1).reshape(b, t, d)
+        o1 = x1 * cos_f32 - x2 * sin_f32
+        o2 = x2 * cos_f32 + x1 * sin_f32
+        return jnp.concatenate([o1, o2], axis=-1).reshape(b, t, d).astype(orig_dtype)
     # Interleaved
-    xr = x.reshape(b, t, d // 2, 2)
+    xr = x_f32.reshape(b, t, d // 2, 2)
     x_rot = jnp.stack([-xr[..., 1], xr[..., 0]], axis=-1).reshape(b, t, d)
-    return x * cos + x_rot * sin
+    return (x_f32 * cos_f32 + x_rot * sin_f32).astype(orig_dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -242,8 +248,22 @@ def apply_rope(
 # ---------------------------------------------------------------------------
 
 
-def _qlinear(x: jax.Array, layer_p: dict[str, jax.Array], quant_mode: QuantMode) -> jax.Array:
+def _qlinear(
+    x: jax.Array,
+    layer_p: dict[str, jax.Array],
+    quant_mode: QuantMode,
+    prequant: tuple[jax.Array, jax.Array] | None = None,
+) -> jax.Array:
     if "weight_scale" in layer_p:
+        if prequant is not None and quant_mode == "w8a8":
+            return quantized_linear_prequant(
+                prequant[0],
+                prequant[1],
+                layer_p["weight"],
+                layer_p["weight_scale"],
+                layer_p.get("bias"),
+                out_dtype=x.dtype,
+            )
         return quantized_linear(x, layer_p["weight"], layer_p["weight_scale"], layer_p.get("bias"), mode=quant_mode)
     return linear(x, layer_p["weight"], layer_p.get("bias"))
 
@@ -264,17 +284,30 @@ def _attention_block(
     b, t, inner_dim = x.shape
     head_dim = inner_dim // heads
 
+    # In W8A8 mode, quantize `x` once when shared across QKV/Q and gate_logits (or unfused Q/K/V)
+    x_prequant: tuple[jax.Array, jax.Array] | None = None
+    if quant_mode == "w8a8" and (b * t) > 16:
+        x_q_key = "to_qkv" if (context is None and "to_qkv" in p) else "to_q"
+        x_quant_count = int("weight_scale" in p[x_q_key])
+        if context is None and "to_qkv" not in p:
+            x_quant_count += int("weight_scale" in p.get("to_k", {})) + int("weight_scale" in p.get("to_v", {}))
+        if "to_gate_logits" in p and "weight_scale" in p["to_gate_logits"]:
+            x_quant_count += 1
+        if x_quant_count >= 2:
+            x_prequant = quantize_activations_i8(x)
+
     if context is None and "to_qkv" in p:
-        qkv = _qlinear(x, p["to_qkv"], quant_mode)
+        qkv = _qlinear(x, p["to_qkv"], quant_mode, prequant=x_prequant)
         q, k, v = jnp.split(qkv, 3, axis=-1)
     elif "to_kv" in p:
-        q = _qlinear(x, p["to_q"], quant_mode)
+        q = _qlinear(x, p["to_q"], quant_mode, prequant=x_prequant)
         kv = _qlinear(ctx, p["to_kv"], quant_mode)
         k, v = jnp.split(kv, 2, axis=-1)
     else:
-        q = _qlinear(x, p["to_q"], quant_mode)
-        k = _qlinear(ctx, p["to_k"], quant_mode)
-        v = _qlinear(ctx, p["to_v"], quant_mode)
+        q = _qlinear(x, p["to_q"], quant_mode, prequant=x_prequant)
+        ctx_prequant = x_prequant if context is None else None
+        k = _qlinear(ctx, p["to_k"], quant_mode, prequant=ctx_prequant)
+        v = _qlinear(ctx, p["to_v"], quant_mode, prequant=ctx_prequant)
 
     q = rms_norm(q, p["q_norm"], eps=norm_eps)
     k = rms_norm(k, p["k_norm"], eps=norm_eps)
@@ -290,7 +323,7 @@ def _attention_block(
     out = sdpa(qh, kh, vh, bias=attn_bias)
 
     if "to_gate_logits" in p:
-        gate_logits = _qlinear(x, p["to_gate_logits"], quant_mode)  # (B, T, H)
+        gate_logits = _qlinear(x, p["to_gate_logits"], quant_mode, prequant=x_prequant)  # (B, T, H)
         gates = 2.0 * jax.nn.sigmoid(gate_logits.astype(jnp.float32)).astype(out.dtype)
         out = out * gates[..., None]
 
@@ -401,6 +434,7 @@ def ltx_video_forward(
     cfg: LtxTransformerConfig,
     quant_mode: QuantMode = "w8a16",
     ts_segments: tuple[jax.Array, jax.Array, jax.Array] | None = None,
+    pe: tuple[jax.Array, jax.Array] | None = None,
 ) -> jax.Array:
     """Full LTX-2.5 Video-Only Transformer forward pass returning velocity ``(B, T, out_channels)``.
 
@@ -446,8 +480,9 @@ def ltx_video_forward(
         cp = params["caption_proj"]
         ctx = linear(gelu_tanh(linear(ctx, cp["lin1_w"], cp["lin1_b"])), cp["lin2_w"], cp["lin2_b"])
 
-    # 3D RoPE
-    pe = precompute_rope_freqs(positions, cfg, dtype)
+    # 3D RoPE kept in FP32 (or reused when hoisted outside the Euler loop)
+    if pe is None:
+        pe = precompute_rope_freqs(positions, cfg, jnp.float32)
 
     # Scan across all 48 transformer blocks
     def _scan_body(carry_x, block_params):
@@ -485,6 +520,7 @@ def x0_predict(
     cfg: LtxTransformerConfig,
     quant_mode: QuantMode = "w8a16",
     ts_segments: tuple[jax.Array, jax.Array, jax.Array] | None = None,
+    pe: tuple[jax.Array, jax.Array] | None = None,
 ) -> jax.Array:
     """Exact match to ``ltx_core.model.transformer.model.X0Model.forward``."""
     # denoise_mask: (B, T, 1), sigma_scalar: (B,)
@@ -500,6 +536,7 @@ def x0_predict(
         cfg,
         quant_mode=quant_mode,
         ts_segments=ts_segments,
+        pe=pe,
     )
     denoised = latent_tokens.astype(jnp.float32) - velocity.astype(jnp.float32) * ts[..., None]
     return denoised.astype(latent_tokens.dtype)
