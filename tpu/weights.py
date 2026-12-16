@@ -114,18 +114,29 @@ def merge_lora_into_state_numpy(
     done = 0
 
     @jax.jit
-    def _merge_int8_jit(w_i8, w_sc, lora_a, lora_b, scale_f):
-        delta = jnp.matmul(lora_b.astype(jnp.float32), lora_a.astype(jnp.float32)) * scale_f
-        full = w_i8.astype(jnp.float32) * w_sc.astype(jnp.float32)[:, None] + delta
-        new_scale = jnp.maximum(jnp.max(jnp.abs(full), axis=1), 1e-12) / 127.0
-        new_w = jnp.clip(jnp.round(full / new_scale[:, None]), -127.0, 127.0).astype(jnp.int8)
-        return new_w, new_scale.astype(jnp.float32)
+    def _merge_int8_batch_jit(w_i8, w_sc, lora_a, lora_b, scale_f):
+        def _one(wi, ws, la, lb):
+            delta = jnp.matmul(lb.astype(jnp.float32), la.astype(jnp.float32)) * scale_f
+            full = wi.astype(jnp.float32) * ws.astype(jnp.float32)[:, None] + delta
+            max_abs = jnp.maximum(jnp.max(jnp.abs(full), axis=1), 1e-12)
+            inv_scale = 127.0 / max_abs
+            new_scale = max_abs * (1.0 / 127.0)
+            new_w = jnp.clip(jnp.round(full * inv_scale[:, None]), -127.0, 127.0).astype(jnp.int8)
+            return new_w, new_scale.astype(jnp.float32)
+
+        return jax.vmap(_one)(w_i8, w_sc, lora_a, lora_b)
 
     @jax.jit
-    def _merge_fp_jit(w_fp, lora_a, lora_b, scale_f):
-        delta = jnp.matmul(lora_b.astype(jnp.float32), lora_a.astype(jnp.float32)) * scale_f
-        return w_fp.astype(jnp.float32) + delta
+    def _merge_fp_batch_jit(w_fp, lora_a, lora_b, scale_f):
+        def _one(wf, la, lb):
+            delta = jnp.matmul(lb.astype(jnp.float32), la.astype(jnp.float32)) * scale_f
+            return wf.astype(jnp.float32) + delta
 
+        return jax.vmap(_one)(w_fp, lora_a, lora_b)
+
+    # Group LoRA pairs by (quant_mode, w_shape, a_shape, b_shape, a_dt, b_dt) so identical shapes
+    # across the 48 transformer layers merge in batched jax.vmap chunks instead of 384 sequential syncs.
+    groups: dict[tuple, list[tuple[str, str, str, str | None]]] = {}
     for a_key in [k for k in lora_tensors if k.endswith(".lora_A.weight")]:
         name = a_key.removeprefix("diffusion_model.").removesuffix(".lora_A.weight")
         w_key = f"{name}.weight"
@@ -133,34 +144,64 @@ def merge_lora_into_state_numpy(
         if w_key not in state:
             raise RuntimeError(f"the kiyo-ltx adapter does not fit this model ({name} missing)")
         b_key = a_key.replace("lora_A", "lora_B")
-        a_jax = raw_to_jax(*lora_tensors[a_key])
-        b_jax = raw_to_jax(*lora_tensors[b_key])
-
         w_arr, w_dt = state[w_key]
-        if sc_key in state:
-            sc_arr, sc_dt = state[sc_key]
-            new_w, new_sc = _merge_int8_jit(
-                jnp.asarray(w_arr, dtype=jnp.int8),
-                raw_to_jax(sc_arr, sc_dt, jnp.float32),
-                a_jax,
-                b_jax,
-                jnp.float32(extra),
-            )
-            state[w_key] = (np.asarray(new_w, dtype=np.int8), "I8")
-            state[sc_key] = (np.asarray(new_sc, dtype=np.float32), "F32")
-        else:
-            merged = _merge_fp_jit(raw_to_jax(w_arr, w_dt), a_jax, b_jax, jnp.float32(extra))
-            if w_dt == "BF16":
-                bf = merged.astype(jnp.bfloat16)
-                u16 = jax.lax.bitcast_convert_type(bf, jnp.uint16)
-                state[w_key] = (np.asarray(u16, dtype=np.uint16), "BF16")
+        a_arr, a_dt = lora_tensors[a_key]
+        b_arr, b_dt = lora_tensors[b_key]
+        is_int8 = sc_key in state
+        sig = ("I8" if is_int8 else w_dt, w_arr.shape, a_arr.shape, b_arr.shape, a_dt, b_dt)
+        groups.setdefault(sig, []).append((a_key, b_key, w_key, sc_key if is_int8 else None))
+
+    scale_f = jnp.float32(extra)
+    # Cap temporary FP32 working set per batch at ~1 GiB (delta + full = ~8 bytes/elem)
+    max_batch_bytes = 1 << 30
+    for sig, items in groups.items():
+        mode_tag, w_shape, _, _, a_dt, b_dt = sig
+        elem_bytes = max(int(w_shape[0]) * int(w_shape[1]) * 8, 1)
+        chunk_size = max(1, min(16, max_batch_bytes // elem_bytes))
+
+        for start in range(0, len(items), chunk_size):
+            chunk = items[start : start + chunk_size]
+            a_stack = np.stack([lora_tensors.pop(a_k)[0] for a_k, _, _, _ in chunk], axis=0)
+            b_stack = np.stack([lora_tensors.pop(b_k)[0] for _, b_k, _, _ in chunk], axis=0)
+            a_jax = raw_to_jax(a_stack, a_dt)
+            b_jax = raw_to_jax(b_stack, b_dt)
+            del a_stack, b_stack
+
+            if mode_tag == "I8":
+                w_stack = np.stack([state[w_k][0] for _, _, w_k, _ in chunk], axis=0)
+                sc_stack = np.stack([raw_to_f32_np(*state[sc_k]) for _, _, _, sc_k in chunk], axis=0)
+                new_w, new_sc = _merge_int8_batch_jit(
+                    jnp.asarray(w_stack, dtype=jnp.int8),
+                    jnp.asarray(sc_stack, dtype=jnp.float32),
+                    a_jax,
+                    b_jax,
+                    scale_f,
+                )
+                new_w_np = np.asarray(new_w, dtype=np.int8)
+                new_sc_np = np.asarray(new_sc, dtype=np.float32)
+                for j, (_, _, w_key, sc_key) in enumerate(chunk):
+                    state[w_key] = (np.ascontiguousarray(new_w_np[j]), "I8")
+                    state[sc_key] = (np.ascontiguousarray(new_sc_np[j]), "F32")
             else:
-                state[w_key] = (np.asarray(merged, dtype=_ST_DTYPE_TO_NP[w_dt]), w_dt)
-        done += 1
+                w_dt = mode_tag
+                w_stack = np.stack([state[w_k][0] for _, _, w_k, _ in chunk], axis=0)
+                merged = _merge_fp_batch_jit(raw_to_jax(w_stack, w_dt), a_jax, b_jax, scale_f)
+                if w_dt == "BF16":
+                    u16 = np.asarray(
+                        jax.lax.bitcast_convert_type(merged.astype(jnp.bfloat16), jnp.uint16),
+                        dtype=np.uint16,
+                    )
+                    for j, (_, _, w_key, _) in enumerate(chunk):
+                        state[w_key] = (np.ascontiguousarray(u16[j]), "BF16")
+                else:
+                    merged_np = np.asarray(merged, dtype=_ST_DTYPE_TO_NP[w_dt])
+                    for j, (_, _, w_key, _) in enumerate(chunk):
+                        state[w_key] = (np.ascontiguousarray(merged_np[j]), w_dt)
+            done += len(chunk)
 
     if not done:
         raise RuntimeError("the kiyo-ltx adapter file holds no adapter pairs")
-    logger.info("TPU weights: merged %d LoRA pairs (extra=%.3f)", done, extra)
+    logger.info("TPU weights: merged %d LoRA pairs in %d shape groups (extra=%.3f)", done, len(groups), extra)
     return done
 
 

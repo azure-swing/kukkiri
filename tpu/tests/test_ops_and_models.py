@@ -19,7 +19,9 @@ from tpu.ops import (
     deform_conv2d_nhwc,
     grid_sample_nhwc,
     pixel_norm,
+    quantize_activations_i8,
     quantized_linear,
+    quantized_linear_prequant,
     rms_norm,
     sdpa,
 )
@@ -433,3 +435,187 @@ def test_onnx_reshape_allowzero_and_extended_ops():
         jnp.float32,
     )
     assert np.allclose(np.asarray(sc), np.array([0.0, 5.0, 0.0, 7.0], dtype=np.float32))
+
+
+def test_quantized_linear_prequant_and_small_row_fallback():
+    rng = np.random.default_rng(11)
+    w_i8 = jnp.asarray(rng.integers(-100, 100, size=(32, 24), dtype=np.int8))
+    w_sc = jnp.asarray(rng.uniform(0.01, 0.05, size=(24,)).astype(np.float32))
+    bias = jnp.asarray(rng.standard_normal((24,)).astype(np.float32))
+
+    # rows > 16: prequant path matches quantized_linear(mode="w8a8") identically
+    x_big = jnp.asarray(rng.standard_normal((1, 20, 32)).astype(np.float32))
+    q_x, act_sc = quantize_activations_i8(x_big)
+    y_pre = quantized_linear_prequant(q_x, act_sc, w_i8, w_sc, bias, out_dtype=x_big.dtype)
+    y_w8a8 = quantized_linear(x_big, w_i8, w_sc, bias, mode="w8a8")
+    assert np.allclose(np.asarray(y_pre), np.asarray(y_w8a8), atol=1e-6)
+
+    # rows <= 16: w8a8 automatically falls back to exact w8a16 path
+    x_small = jnp.asarray(rng.standard_normal((1, 8, 32)).astype(np.float32))
+    y_s_w8a8 = quantized_linear(x_small, w_i8, w_sc, bias, mode="w8a8")
+    y_s_w8a16 = quantized_linear(x_small, w_i8, w_sc, bias, mode="w8a16")
+    assert np.allclose(np.asarray(y_s_w8a8), np.asarray(y_s_w8a16), atol=1e-6)
+
+
+def test_pallas_flash_attention_non128_padding_and_segment_ids(monkeypatch):
+    """Verify _pallas_tpu_flash_attention pads non-128 seq lengths and masks padded KVs via SegmentIds."""
+    import sys
+    import types
+    from tpu import ops as tpu_ops
+
+    rng = np.random.default_rng(13)
+    # 135 tokens (non-multiple of 128, simulating --full-frame arbitrary resolution)
+    q = jnp.asarray(rng.standard_normal((1, 135, 2, 128)).astype(np.float32))
+    k = jnp.asarray(rng.standard_normal((1, 135, 2, 128)).astype(np.float32))
+    v = jnp.asarray(rng.standard_normal((1, 135, 2, 128)).astype(np.float32))
+    scale = 1.0 / np.sqrt(128.0)
+
+    captured: dict = {}
+
+    class _BlockSizes:
+        def __init__(self, **kw):
+            captured["block_sizes"] = kw
+
+    class _SegmentIds:
+        def __init__(self, q, kv):
+            self.q = q
+            self.kv = kv
+
+    def _fake_flash_attention(q_t, k_t, v_t, *, segment_ids=None, causal=False, sm_scale=1.0, block_sizes=None):
+        assert q_t.shape[2] % 128 == 0 and k_t.shape[2] % 128 == 0
+        captured["q_pad_len"] = q_t.shape[2]
+        captured["segment_ids"] = segment_ids
+        scores = jnp.einsum("bhtd,bhsd->bhts", q_t, k_t) * sm_scale
+        if segment_ids is not None:
+            mask = segment_ids.q[:, None, :, None] == segment_ids.kv[:, None, None, :]
+            scores = jnp.where(mask, scores, -1e9)
+        w = jax.nn.softmax(scores, axis=-1)
+        return jnp.einsum("bhts,bhsd->bhtd", w, v_t)
+
+    fake_mod = types.ModuleType("jax.experimental.pallas.ops.tpu.flash_attention")
+    fake_mod.BlockSizes = _BlockSizes
+    fake_mod.SegmentIds = _SegmentIds
+    fake_mod.flash_attention = _fake_flash_attention
+    monkeypatch.setitem(sys.modules, "jax.experimental.pallas.ops.tpu.flash_attention", fake_mod)
+    monkeypatch.setattr(jax, "default_backend", lambda: "tpu")
+
+    out = tpu_ops._pallas_tpu_flash_attention(q, k, v, scale)
+    assert out is not None
+    assert out.shape == (1, 135, 2, 128)
+    assert captured["q_pad_len"] == 256
+    assert captured["segment_ids"] is not None
+    assert bool(jnp.all(captured["segment_ids"].q == 0))
+    assert bool(jnp.all(captured["segment_ids"].kv[:, :135] == 0))
+    assert bool(jnp.all(captured["segment_ids"].kv[:, 135:] == 1))
+
+    # Must match unpadded exact SDPA reference
+    scores_ref = jnp.einsum("bthd,bshd->bhts", q, k) * scale
+    ref = jnp.einsum("bhts,bshd->bthd", jax.nn.softmax(scores_ref, axis=-1), v)
+    assert np.allclose(np.asarray(out), np.asarray(ref), atol=1e-5)
+
+
+def test_vae_stacked_res_x_scan_parity():
+    """Verify lax.scan-stacked res_x stage matches unrolled ResBlock execution."""
+    from tpu.ltx_vae import _pack_res_x_stage
+
+    rng = np.random.default_rng(19)
+    cfg = LtxVaeConfig(
+        in_channels=3,
+        out_channels=3,
+        latent_channels=4,
+        patch_size=1,
+        encoder_blocks=(("res_x", {"num_layers": 3}),),
+        decoder_blocks=(("res_x", {"num_layers": 3}),),
+    )
+
+    def _mk_res():
+        return {
+            "conv1_w": jnp.asarray(rng.standard_normal((3, 3, 3, 4, 4)).astype(np.float32) * 0.05),
+            "conv1_b": jnp.asarray(rng.standard_normal((4,)).astype(np.float32) * 0.05),
+            "conv2_w": jnp.asarray(rng.standard_normal((3, 3, 3, 4, 4)).astype(np.float32) * 0.05),
+            "conv2_b": jnp.asarray(rng.standard_normal((4,)).astype(np.float32) * 0.05),
+        }
+
+    res_list = [_mk_res() for _ in range(3)]
+    stats = {"mean": jnp.zeros((4,), dtype=jnp.float32), "std": jnp.ones((4,), dtype=jnp.float32)}
+    base_enc = {
+        "conv_in_w": jnp.asarray(rng.standard_normal((3, 3, 3, 3, 4)).astype(np.float32) * 0.1),
+        "conv_in_b": jnp.zeros((4,), dtype=jnp.float32),
+        "conv_out_w": jnp.asarray(rng.standard_normal((3, 3, 3, 4, 4)).astype(np.float32) * 0.1),
+        "conv_out_b": jnp.zeros((4,), dtype=jnp.float32),
+    }
+    p_unrolled = {"stats": stats, "encoder": {**base_enc, "blocks": [{"type": "res_x", "res_blocks": res_list}]}}
+    p_stacked = {"stats": stats, "encoder": {**base_enc, "blocks": [_pack_res_x_stage(res_list)]}}
+    assert "res_blocks_stacked" in p_stacked["encoder"]["blocks"][0]
+
+    vid = jnp.asarray(rng.standard_normal((1, 5, 4, 4, 3)).astype(np.float32))
+    z_unrolled = vae_encode_ndhwc(vid, p_unrolled, cfg)
+    z_stacked = vae_encode_ndhwc(vid, p_stacked, cfg)
+    assert np.allclose(np.asarray(z_unrolled), np.asarray(z_stacked), atol=1e-5)
+
+
+def test_batched_lora_merge_matches_reference(tmp_path):
+    """Verify shape-grouped jax.vmap LoRA merge matches exact per-layer FP32 reference."""
+    import json
+    from tpu.weights import merge_lora_into_state_numpy
+
+    rng = np.random.default_rng(23)
+    state: dict[str, tuple[np.ndarray, str]] = {}
+    lora_tensors: dict[str, np.ndarray] = {}
+    expected: dict[str, tuple[np.ndarray, np.ndarray | None]] = {}
+    extra = 0.75
+
+    # 3 INT8 layers of identical shape (16, 12) + 2 FP32 layers of shape (8, 12)
+    for i in range(3):
+        w = rng.integers(-80, 80, size=(16, 12), dtype=np.int8)
+        sc = rng.uniform(0.01, 0.05, size=(16,)).astype(np.float32)
+        la = rng.standard_normal((4, 12)).astype(np.float32) * 0.1
+        lb = rng.standard_normal((16, 4)).astype(np.float32) * 0.1
+        state[f"blk.{i}.weight"] = (w.copy(), "I8")
+        state[f"blk.{i}.weight_scale"] = (sc.copy(), "F32")
+        lora_tensors[f"diffusion_model.blk.{i}.lora_A.weight"] = la
+        lora_tensors[f"diffusion_model.blk.{i}.lora_B.weight"] = lb
+
+        full = w.astype(np.float32) * sc[:, None] + (lb @ la) * extra
+        exp_sc = np.maximum(np.max(np.abs(full), axis=1), 1e-12) / 127.0
+        exp_w = np.clip(np.round(full / exp_sc[:, None]), -127.0, 127.0).astype(np.int8)
+        expected[f"blk.{i}"] = (exp_w, exp_sc)
+
+    for i in range(2):
+        w = rng.standard_normal((8, 12)).astype(np.float32)
+        la = rng.standard_normal((4, 12)).astype(np.float32) * 0.1
+        lb = rng.standard_normal((8, 4)).astype(np.float32) * 0.1
+        state[f"fp.{i}.weight"] = (w.copy(), "F32")
+        lora_tensors[f"diffusion_model.fp.{i}.lora_A.weight"] = la
+        lora_tensors[f"diffusion_model.fp.{i}.lora_B.weight"] = lb
+        expected[f"fp.{i}"] = (w + (lb @ la) * extra, None)
+
+    # Write minimal safetensors adapter file
+    header = {}
+    body = bytearray()
+    for k, arr in lora_tensors.items():
+        raw = arr.tobytes()
+        start = len(body)
+        body.extend(raw)
+        header[k] = {"dtype": "F32", "shape": list(arr.shape), "data_offsets": [start, len(body)]}
+    h_bytes = json.dumps(header).encode("utf-8")
+    adapter_path = tmp_path / "lora.safetensors"
+    with open(adapter_path, "wb") as f:
+        f.write(len(h_bytes).to_bytes(8, "little"))
+        f.write(h_bytes)
+        f.write(body)
+
+    merged_count = merge_lora_into_state_numpy(state, adapter_path, extra)
+    assert merged_count == 5
+    for i in range(3):
+        exp_w, exp_sc = expected[f"blk.{i}"]
+        got_w, dt_w = state[f"blk.{i}.weight"]
+        got_sc, dt_sc = state[f"blk.{i}.weight_scale"]
+        assert dt_w == "I8" and dt_sc == "F32"
+        assert np.allclose(got_sc, exp_sc, atol=1e-6)
+        assert np.max(np.abs(got_w.astype(np.int32) - exp_w.astype(np.int32))) <= 1
+    for i in range(2):
+        exp_w, _ = expected[f"fp.{i}"]
+        got_w, dt_w = state[f"fp.{i}.weight"]
+        assert dt_w == "F32"
+        assert np.allclose(got_w, exp_w, atol=1e-5)

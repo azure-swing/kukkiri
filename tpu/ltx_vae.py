@@ -260,6 +260,26 @@ def _extract_resnet_params(
     return out
 
 
+def _can_stack_res_blocks(res_list: list[dict[str, Any]]) -> bool:
+    """Return True when a res_x stage has >=2 structurally identical ResBlocks safe for jax.lax.scan."""
+    if len(res_list) <= 1:
+        return False
+    first_leaves, first_treedef = jax.tree_util.tree_flatten(res_list[0])
+    first_sig = [(a.shape, a.dtype) for a in first_leaves]
+    for blk in res_list[1:]:
+        leaves, treedef = jax.tree_util.tree_flatten(blk)
+        if treedef != first_treedef or [(a.shape, a.dtype) for a in leaves] != first_sig:
+            return False
+    return True
+
+
+def _pack_res_x_stage(res_list: list[dict[str, Any]]) -> dict[str, Any]:
+    if _can_stack_res_blocks(res_list):
+        stacked = jax.tree_util.tree_map(lambda *xs: jnp.stack(xs, axis=0), *res_list)
+        return {"type": "res_x", "res_blocks_stacked": stacked}
+    return {"type": "res_x", "res_blocks": res_list}
+
+
 def load_ltx_vae_params(
     vae_path: Path,
     dtype: jnp.dtype = jnp.bfloat16,
@@ -268,9 +288,10 @@ def load_ltx_vae_params(
     raw, meta = read_safetensors_numpy(Path(vae_path))
     cfg = LtxVaeConfig.from_metadata(meta)
 
+    # Keep per-channel latent normalization stats in FP32 to avoid BF16 scale/offset drift
     stats = {
-        "mean": raw_to_jax(*raw["per_channel_statistics.mean-of-means"], dtype),
-        "std": raw_to_jax(*raw["per_channel_statistics.std-of-means"], dtype),
+        "mean": raw_to_jax(*raw["per_channel_statistics.mean-of-means"], jnp.float32),
+        "std": raw_to_jax(*raw["per_channel_statistics.std-of-means"], jnp.float32),
     }
 
     # --- Encoder ---
@@ -281,7 +302,7 @@ def load_ltx_vae_params(
         if bname == "res_x":
             nl = int(bcfg["num_layers"])
             res_list = [_extract_resnet_params(raw, f"{bp}.res_blocks.{j}", dtype) for j in range(nl)]
-            enc_blocks_params.append({"type": "res_x", "res_blocks": res_list})
+            enc_blocks_params.append(_pack_res_x_stage(res_list))
         elif bname == "res_x_y":
             ch = ch * int(bcfg.get("multiplier", 2))
             enc_blocks_params.append({"type": "res_x_y", "res": _extract_resnet_params(raw, bp, dtype)})
@@ -343,7 +364,7 @@ def load_ltx_vae_params(
         if bname == "res_x":
             nl = int(bcfg["num_layers"])
             res_list = [_extract_resnet_params(raw, f"{bp}.res_blocks.{j}", dtype) for j in range(nl)]
-            dec_blocks_params.append({"type": "res_x", "res_blocks": res_list})
+            dec_blocks_params.append(_pack_res_x_stage(res_list))
         elif bname == "res_x_y":
             dec_blocks_params.append({"type": "res_x_y", "res": _extract_resnet_params(raw, bp, dtype)})
         elif bname in ("compress_time", "compress_space", "compress_all"):
@@ -399,8 +420,15 @@ def vae_encode_ndhwc(
     for blk in enc["blocks"]:
         btype = blk["type"]
         if btype == "res_x":
-            for rp in blk["res_blocks"]:
-                x = _resnet_block_3d(x, rp, cfg, causal=True)
+            if "res_blocks_stacked" in blk:
+                x, _ = jax.lax.scan(
+                    lambda h, rp: (_resnet_block_3d(h, rp, cfg, causal=True), None),
+                    x,
+                    blk["res_blocks_stacked"],
+                )
+            else:
+                for rp in blk["res_blocks"]:
+                    x = _resnet_block_3d(x, rp, cfg, causal=True)
         elif btype == "res_x_y":
             x = _resnet_block_3d(x, blk["res"], cfg, causal=True)
         elif btype == "s2d":
@@ -424,9 +452,9 @@ def vae_encode_ndhwc(
         spatial_padding_mode=cfg.spatial_padding_mode,
     )
     means = x[..., : cfg.latent_channels]
-    mean = params["stats"]["mean"].astype(means.dtype)
-    std = params["stats"]["std"].astype(means.dtype)
-    return (means - mean) / std
+    mean = params["stats"]["mean"].astype(jnp.float32)
+    std = params["stats"]["std"].astype(jnp.float32)
+    return ((means.astype(jnp.float32) - mean) / std).astype(means.dtype)
 
 
 def vae_decode_ndhwc(
@@ -437,9 +465,9 @@ def vae_decode_ndhwc(
     """Decode normalized latents ``(B, F', H', W', 128)`` -> RGB video ``(B, F, H, W, 3)`` in ``[-1, 1]``."""
     dec = params["decoder"]
     causal = cfg.causal_decoder
-    mean = params["stats"]["mean"].astype(latents_ndhwc.dtype)
-    std = params["stats"]["std"].astype(latents_ndhwc.dtype)
-    x = latents_ndhwc * std + mean
+    mean = params["stats"]["mean"].astype(jnp.float32)
+    std = params["stats"]["std"].astype(jnp.float32)
+    x = (latents_ndhwc.astype(jnp.float32) * std + mean).astype(latents_ndhwc.dtype)
     x = causal_conv3d_ndhwc(
         x,
         dec["conv_in_w"],
@@ -450,8 +478,15 @@ def vae_decode_ndhwc(
     for blk in dec["blocks"]:
         btype = blk["type"]
         if btype == "res_x":
-            for rp in blk["res_blocks"]:
-                x = _resnet_block_3d(x, rp, cfg, causal=causal)
+            if "res_blocks_stacked" in blk:
+                x, _ = jax.lax.scan(
+                    lambda h, rp: (_resnet_block_3d(h, rp, cfg, causal=causal), None),
+                    x,
+                    blk["res_blocks_stacked"],
+                )
+            else:
+                for rp in blk["res_blocks"]:
+                    x = _resnet_block_3d(x, rp, cfg, causal=causal)
         elif btype == "res_x_y":
             x = _resnet_block_3d(x, blk["res"], cfg, causal=causal)
         elif btype == "d2s":
@@ -541,8 +576,8 @@ class JaxLtxVae:
             bgr_u8, is_finite = self._decode_bgr_u8_jit(z, self.params)
             bgr_u8, is_finite = jax.block_until_ready((bgr_u8, is_finite))
             return np.asarray(bgr_u8, dtype=np.uint8), bool(is_finite)
-        vid = self._tiled_decode_temporal(z, tile_latents=temporal_tile_latents, overlap_latents=2)
-        vid_np = np.asarray(vid.astype(jnp.float32))
+        # Keep blended tiled video on host RAM instead of bouncing 300 MB-1.2 GB through TPU HBM
+        vid_np = self._tiled_decode_temporal_np(z, tile_latents=temporal_tile_latents, overlap_latents=2)
         is_finite_val = bool(np.all(np.isfinite(vid_np)))
         bgr_np = np.clip((vid_np + 1.0) * 127.5 + 0.5, 0.0, 255.0).astype(np.uint8)[..., ::-1]
         return np.ascontiguousarray(bgr_np), is_finite_val
@@ -604,7 +639,7 @@ class JaxLtxVae:
 
         return jnp.asarray(acc / np.maximum(wgt, 1e-6), dtype=self.dtype)
 
-    def _tiled_decode_temporal(self, z: jax.Array, tile_latents: int, overlap_latents: int) -> jax.Array:
+    def _tiled_decode_temporal_np(self, z: jax.Array, tile_latents: int, overlap_latents: int) -> np.ndarray:
         b, f_lat, h_lat, w_lat, _ = z.shape
         f_out = (f_lat - 1) * 8 + 1
         tile_latents = max(3, tile_latents)
@@ -645,4 +680,7 @@ class JaxLtxVae:
             acc[:, s_px : s_px + t_len] += v_use * ramp[None, :, None, None, None]
             wgt[:, s_px : s_px + t_len] += ramp[None, :, None, None, None]
 
-        return jnp.asarray(acc / np.maximum(wgt, 1e-6), dtype=self.dtype)
+        return acc / np.maximum(wgt, 1e-6)
+
+    def _tiled_decode_temporal(self, z: jax.Array, tile_latents: int, overlap_latents: int) -> jax.Array:
+        return jnp.asarray(self._tiled_decode_temporal_np(z, tile_latents, overlap_latents), dtype=self.dtype)

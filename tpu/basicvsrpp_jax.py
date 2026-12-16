@@ -408,6 +408,18 @@ def load_basicvsrpp_params(weights_path: Path, dtype: jnp.dtype = jnp.bfloat16) 
     }
 
 
+def basicvsrpp_bgr_u8_forward(
+    lqs_bgr_u8: jax.Array,
+    params: dict[str, Any],
+    compute_dtype: jnp.dtype,
+) -> jax.Array:
+    """Fused uint8 BGR -> compute_dtype RGB [0, 1] -> BasicVSR++ -> uint8 BGR inside XLA (4x less PCIe traffic)."""
+    x_rgb = (lqs_bgr_u8[..., ::-1].astype(jnp.float32) * (1.0 / 255.0)).astype(compute_dtype)
+    y_rgb = basicvsrpp_forward(x_rgb, params)
+    y_u8 = jnp.clip(jnp.round(y_rgb.astype(jnp.float32) * 255.0), 0.0, 255.0).astype(jnp.uint8)
+    return y_u8[..., ::-1]
+
+
 class JaxVideoRestorer:
     """Drop-in TPU/JAX replacement for ``kukkiri.restorer.VideoRestorer`` (BasicVSR++)."""
 
@@ -428,6 +440,7 @@ class JaxVideoRestorer:
         self.static_batch = max(1, int(static_batch))
         self.params = load_basicvsrpp_params(wfile, dtype=self.dtype)
         self._forward_jit = jax.jit(basicvsrpp_forward)
+        self._forward_bgr_u8_jit = jax.jit(lambda x, prms: basicvsrpp_bgr_u8_forward(x, prms, self.dtype))
         self.ltx = ltx
         self.ltx_min_size = ltx_min_size
 
@@ -446,11 +459,8 @@ class JaxVideoRestorer:
         m = select_bucket(n, self.buckets) if self.buckets else n
         if m > n:
             x_bgr = np.concatenate([x_bgr, np.repeat(x_bgr[-1:], m - n, axis=0)], axis=0)
-        x_rgb = jnp.asarray(x_bgr[..., ::-1], dtype=jnp.float32)[None] / 255.0
-        y_rgb = self._forward_jit(x_rgb.astype(self.dtype), self.params)
-        y_rgb = jax.block_until_ready(y_rgb)
-        out_rgb = np.asarray(jnp.clip(jnp.round(y_rgb[0, :n].astype(jnp.float32) * 255.0), 0, 255).astype(np.uint8))
-        return np.ascontiguousarray(out_rgb[..., ::-1])
+        y_bgr = jax.block_until_ready(self._forward_bgr_u8_jit(jnp.asarray(x_bgr[None], dtype=jnp.uint8), self.params))
+        return np.ascontiguousarray(np.asarray(y_bgr, dtype=np.uint8)[0, :n])
 
     def restore_canvases(self, clips: list[np.ndarray]) -> list[np.ndarray]:
         """Batch-restore clips padded to static frame buckets AND static batch sizes (1 or static_batch)."""
@@ -480,13 +490,12 @@ class JaxVideoRestorer:
                     orig_lens.append(n)
                     if b_len > n:
                         arr = np.concatenate([arr, np.repeat(arr[-1:], b_len - n, axis=0)], axis=0)
-                    padded.append(arr[..., ::-1])
+                    padded.append(arr)
                 # Pad batch dim to static_batch so XLA never recompiles for intermediate batch sizes (e.g. 2, 3)
                 while len(padded) < sb:
                     padded.append(padded[-1])
-                batch_rgb = jnp.asarray(np.stack(padded, axis=0), dtype=jnp.float32) / 255.0
-                y_rgb = jax.block_until_ready(self._forward_jit(batch_rgb.astype(self.dtype), self.params))
-                y_u8 = np.asarray(jnp.clip(jnp.round(y_rgb.astype(jnp.float32) * 255.0), 0, 255).astype(np.uint8))
+                batch_bgr = jnp.asarray(np.stack(padded, axis=0), dtype=jnp.uint8)
+                y_bgr = np.asarray(jax.block_until_ready(self._forward_bgr_u8_jit(batch_bgr, self.params)), dtype=np.uint8)
                 for b_i, (orig_idx, n) in enumerate(zip(chunk_idxs, orig_lens)):
-                    out[orig_idx] = np.ascontiguousarray(y_u8[b_i, :n, ..., ::-1])
+                    out[orig_idx] = np.ascontiguousarray(y_bgr[b_i, :n])
         return out  # type: ignore[return-value]
