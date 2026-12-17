@@ -138,6 +138,7 @@ class TpuConfig:
     duration_s: float | None = None
     ffmpeg: str = "ffmpeg"
     attention_backend: AttentionBackend = "auto"
+    smart_remux: bool = True
 
 
 @dataclass
@@ -712,6 +713,42 @@ def _restore_once(
     scale_to = output_size(height, width, config.max_pixels)
     subs = subtitle_source(active_src, dst_path, section=is_section)
 
+    # Smart low-res fast-scan + lossless GOP stream-copy path for sparse-mosaic videos
+    can_smart = (
+        config.smart_remux
+        and not config.full_frame
+        and live_dir is None
+        and patch is None
+        and scale_to is None
+        and config.max_fps is None
+        and info.get("rotation", 0) == 0
+    )
+    if can_smart:
+        smart_res, detector = _try_smart_remux(
+            active_src=active_src,
+            dst_path=dst_path,
+            wdir=wdir,
+            version=version,
+            use_ltx=use_ltx,
+            work=work,
+            info=info,
+            orig_bitrate=orig_bitrate,
+            fps=fps,
+            stride=stride,
+            threshold=threshold,
+            subs=subs,
+            config=config,
+            dev_info=dev_info,
+            dtype=dtype,
+            progress=progress,
+            detector=detector,
+            restorer=restorer,
+            ltx_restorer=ltx_restorer,
+            t0=t0,
+        )
+        if smart_res is not None:
+            return smart_res
+
     if progress:
         progress(TpuProgressEvent(0.0, "loading_models", 0, n_frames_raw))
 
@@ -1078,6 +1115,518 @@ def _restore_once(
         realtime_ratio=round(vid_dur / max(remaster_s, 1e-3), 3),
         face_tracks=faces,
         patch=patch_written,
+    )
+
+
+def _stream_copy_whole(
+    src_path: Path,
+    dst_path: Path,
+    *,
+    work: Path,
+    subtitles: Path | None,
+    ffmpeg: str,
+) -> None:
+    """Losslessly stream-copy a clean (zero-mosaic) video with audio and subtitles preserved."""
+    from kukkiri.video_io import MP4_AUDIO, subtitle_codecs, subtitle_options
+    from tpu.video_io import _audio_codecs
+
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    is_mp4 = dst_path.suffix.lower() in (".mp4", ".mov")
+    audio_src = ensure_muxable_audio(src_path, work, ffmpeg=ffmpeg) if is_mp4 else src_path
+    audio_codecs = _audio_codecs(audio_src)
+    if not audio_codecs or not is_mp4 or all(c in MP4_AUDIO for c in audio_codecs):
+        audio_args = ["-c:a", "copy"]
+    else:
+        audio_args = ["-c:a", "aac", "-b:a", "192k"]
+
+    sub_inputs: list[str] = []
+    sub_opts: list[str] = []
+    if subtitles is not None:
+        same_src = subtitles.resolve() == audio_src.resolve()
+        sub_opts, _ = subtitle_options(subtitle_codecs(subtitles), dst_path, 0 if same_src else 1)
+        if sub_opts and not same_src:
+            sub_inputs = ["-i", str(subtitles)]
+
+    cmd = [
+        ffmpeg, "-y", "-nostdin", "-loglevel", "error",
+        "-i", str(audio_src),
+        *sub_inputs,
+        "-map", "0:v:0", "-map", "0:a?",
+        "-c:v", "copy",
+        *audio_args,
+        *sub_opts,
+        *(["-movflags", "+faststart"] if is_mp4 else []),
+        str(dst_path),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
+    if proc.returncode != 0 or not dst_path.is_file():
+        raise FFmpegError(f"failed to stream-copy clean video: {proc.stderr[-1500:]}")
+
+
+def _restore_dirty_segment(
+    seg_src: Path,
+    seg_dst: Path,
+    *,
+    seg_n_frames: int,
+    seg_start_frame: int,
+    gop_index,
+    stride: int,
+    cap: int | None,
+    config: TpuConfig,
+    det: JaxMosaicDetector,
+    vsr: JaxVideoRestorer | None,
+    ltx: JaxLtxRestorer | None,
+    on_frame_done: Callable[[int], None] | None = None,
+) -> tuple[int, int, int, list[tuple[int, int]]]:
+    """Full-resolution TPU restore of one dirty GOP span into a codec-matched MP4 segment."""
+    from tpu.smart_remux import MatchedSegmentWriter
+
+    window = max(CLIP, config.min_length - 1) + config.gap + 32
+    frames = TpuFrameStore(
+        seg_src,
+        batch=config.detect_batch,
+        scale_to=None,
+        budget_bytes=int(config.frame_budget_gb * (1 << 30)),
+        min_window=window,
+        stride=stride,
+        ffmpeg=config.ffmpeg,
+    )
+    est_restored = max(1, -(-seg_n_frames // max(1, stride)))
+    writer = MatchedSegmentWriter(
+        seg_dst,
+        gop_index,
+        qp=config.qp,
+        max_bitrate=cap,
+        preset=config.encoder_preset,
+        ffmpeg=config.ffmpeg,
+    )
+
+    source = _JobSource(est_restored + 64, maxsize=256)
+    tpu_lock = threading.Lock() if getattr(det, "backend_used", None) == "jax" else None
+    pstats: dict = {"n_frames": 0, "n_detections": 0, "n_tracks": 0, "tracks": [], "face_tracks": []}
+    last_frame: list[np.ndarray | None] = [None]
+
+    def seg_sink(fi: int, frame_bgr: np.ndarray) -> None:
+        last_frame[0] = frame_bgr
+        rem = seg_n_frames - writer.n
+        if rem > 0:
+            w_cnt = min(stride, rem)
+            writer.write(frame_bgr, times=w_cnt)
+            if on_frame_done:
+                on_frame_done(w_cnt)
+
+    def _produce() -> None:
+        bq: queue.Queue = queue.Queue(maxsize=4)
+
+        def _feed() -> None:
+            try:
+                for b in frames.iter_batches():
+                    bq.put(b)
+            except BaseException as e:
+                pstats.setdefault("error", e)
+            finally:
+                bq.put(None)
+
+        feeder = threading.Thread(target=_feed, daemon=True)
+        feeder.start()
+        fi = 0
+        prev_hist = None
+        tk = GappedTracker(max_gap=config.gap, min_length=config.min_length)
+        em = _SpanEmitter(min_length=config.min_length)
+        is_face: dict[int, bool] = {}
+        begun: set[int] = set()
+        recent: dict[int, np.ndarray] = {}
+        tk.mosaic_at = lambda f_idx, cells: _looks_mosaic_np(recent.get(f_idx), cells)
+
+        def _face(tr: Track) -> bool:
+            if tr.track_id not in is_face:
+                is_face[tr.track_id] = is_face_track(tr)
+            return is_face[tr.track_id]
+
+        def _begin(tr: Track) -> None:
+            if tr.track_id in begun:
+                return
+            begun.add(tr.track_id)
+            p = tr.split_from
+            if p is not None and not _face(tr) and not is_face.get(p.track_id, is_face_track(p)):
+                tk.hand_in(tr, SEAM)
+            tr.split_from = None
+
+        def _close(tracks_list) -> None:
+            for tr in tracks_list:
+                _begin(tr)
+                begun.discard(tr.track_id)
+                verdict = _face(tr)
+                ab = tr.absorbed_by
+                if ab is not None and not verdict and not is_face.get(ab.track_id, is_face_track(ab)):
+                    tk.hand_over(tr, SEAM)
+                tr.absorbed_by = None
+                is_face.pop(tr.track_id, None)
+                if verdict:
+                    pstats["face_tracks"].append(
+                        (seg_start_frame + tr.start * stride, seg_start_frame + tr.end * stride)
+                    )
+                    continue
+                pstats["n_tracks"] += 1
+                pstats["tracks"].append((tr.start, tr.end))
+                for job in em.close(tr):
+                    source.put(job)
+
+        try:
+            while True:
+                batch = bq.get()
+                if batch is None:
+                    break
+                if fi + len(batch) > len(source.pending):
+                    extra = fi + len(batch) - len(source.pending) + 256
+                    with source.lock:
+                        source.pending = np.concatenate([source.pending, np.zeros(extra, np.int32)])
+                cuts, prev_hist = _cut_flags_np(batch, prev_hist, config.cut_tv)
+                if tpu_lock is not None:
+                    with tpu_lock:
+                        per_frame = det.detect_frames(batch, batch_size=config.detect_batch)
+                else:
+                    per_frame = det.detect_frames(batch, batch_size=config.detect_batch)
+                for frame, cut, dets in zip(batch, cuts, per_frame):
+                    dets = [d for d in dets if d.label in (MOSAIC_LABEL, FACE_LABEL)]
+                    if cut and fi > 0:
+                        _close(tk.finish())
+                    pstats["n_detections"] += len(dets)
+                    recent[fi] = frame
+                    recent.pop(fi - 2, None)
+                    _close(tk.push(fi, dets))
+                    for tr in tk.active:
+                        for job in em.poll(tr, tk.confirmed[tr.track_id]):
+                            _begin(tr)
+                            if not _face(tr):
+                                source.put(job)
+                    source.advance(min([em.next_start(tr) for tr in tk.active] + [fi + 1]))
+                    fi += 1
+            _close(tk.finish())
+        except BaseException as e:
+            pstats.setdefault("error", e)
+            frames.stop()
+        finally:
+            pstats["n_frames"] = fi
+            while feeder.is_alive():
+                try:
+                    bq.get(timeout=0.5)
+                except queue.Empty:
+                    pass
+            feeder.join()
+            source.close(fi)
+
+    producer = threading.Thread(target=_produce, daemon=True)
+    producer.start()
+    try:
+        touched = _consume_stream_tpu(
+            source,
+            frames,
+            vsr,
+            ltx,
+            seg_sink,
+            ltx_min_size=config.ltx_min_size,
+            vsr_batch=config.vsr_batch,
+            max_ahead=max(window, frames.max_window // 2),
+            layer_sink=None,
+            tpu_lock=tpu_lock,
+        )
+        producer.join()
+        if "error" in pstats:
+            raise pstats["error"]
+        # Guarantee exact frame count match with original GOP span (0 ms A/V drift)
+        if writer.n < seg_n_frames and last_frame[0] is not None:
+            pad = seg_n_frames - writer.n
+            writer.write(last_frame[0], times=pad)
+            if on_frame_done:
+                on_frame_done(pad)
+        writer.close()
+    except BaseException:
+        frames.stop()
+        source.abort()
+        producer.join(timeout=30)
+        writer.abort()
+        raise
+
+    return len(touched) * stride, int(pstats["n_tracks"]), int(source.n_jobs), list(pstats["face_tracks"])
+
+
+def _try_smart_remux(
+    *,
+    active_src: Path,
+    dst_path: Path,
+    wdir: Path,
+    version: str,
+    use_ltx: bool,
+    work: Path,
+    info: dict,
+    orig_bitrate: int,
+    fps: float,
+    stride: int,
+    threshold: float,
+    subs: Path | None,
+    config: TpuConfig,
+    dev_info,
+    dtype,
+    progress: Callable[[TpuProgressEvent], None] | None,
+    detector: JaxMosaicDetector | None,
+    restorer: JaxVideoRestorer | None,
+    ltx_restorer: JaxLtxRestorer | None,
+    t0: float,
+) -> tuple[TpuRestoreResult | None, JaxMosaicDetector | None]:
+    """Attempt Pass-1 384x384 fast scan + Pass-2 lossless GOP copy + dirty-only restore.
+
+    Returns ``(result, detector)``. When ``result`` is ``None``, the caller falls back
+    to standard single-pass ``_restore_once`` while reusing the already-loaded ``detector``.
+    """
+    from tpu.smart_remux import (
+        concat_gop_segments,
+        extract_gop_spans,
+        fast_scan_mosaics,
+        index_gops,
+        plan_gop_segments,
+    )
+
+    t_idx = time.time()
+    gop_index = index_gops(active_src)
+    if not gop_index.compatible:
+        logger.info("TPU smart-remux skipped (%s); using full-stream restore", gop_index.reason)
+        return None, detector
+
+    logger.info(
+        "TPU smart-remux: indexed %d closed GOPs (%d frames, %s %s %dx%d) in %.2fs",
+        len(gop_index.gops),
+        gop_index.total_frames,
+        gop_index.codec_name,
+        gop_index.profile,
+        gop_index.width,
+        gop_index.height,
+        time.time() - t_idx,
+    )
+
+    if progress:
+        progress(TpuProgressEvent(0.0, "loading_detector", 0, gop_index.total_frames))
+
+    det = detector or JaxMosaicDetector(
+        detector_onnx_path(wdir, version),
+        threshold=threshold,
+        backend=config.detector_backend,
+        dtype=dtype,
+    )
+
+    t_remaster = time.time()
+
+    def _scan_progress(pct: float, done: int, total: int, eta: float | None) -> None:
+        if progress:
+            progress(TpuProgressEvent(pct, "fast_scan", done, total, eta))
+
+    dirty_intervals, n_scanned, scan_s = fast_scan_mosaics(
+        active_src,
+        gop_index,
+        det,
+        stride=stride,
+        cut_tv=config.cut_tv,
+        gap=config.gap,
+        min_length=config.min_length,
+        detect_batch=config.detect_batch,
+        ffmpeg=config.ffmpeg,
+        progress=_scan_progress,
+    )
+
+    segments = plan_gop_segments(
+        gop_index,
+        dirty_intervals,
+        pad_frames=max(16, 8 * stride),
+        merge_gap_gops=1,
+    )
+    dirty_frames = sum(s.n_frames for s in segments if s.kind == "dirty")
+    dirty_ratio = dirty_frames / max(1, gop_index.total_frames)
+    n_dirty = sum(1 for s in segments if s.kind == "dirty")
+    n_clean = sum(1 for s in segments if s.kind == "clean")
+    vid_dur = float(info.get("duration") or (gop_index.total_frames / max(float(gop_index.avg_frame_rate), 1e-3)))
+
+    logger.info(
+        "TPU smart-remux scan: %d frames in %.1fs (%.1fx realtime); %d dirty span(s) (%.1f%%), %d clean span(s) (%.1f%% lossless GOP copy)",
+        n_scanned,
+        scan_s,
+        vid_dur / max(scan_s, 1e-3),
+        n_dirty,
+        100.0 * dirty_ratio,
+        n_clean,
+        100.0 * (1.0 - dirty_ratio),
+    )
+
+    if dirty_frames == 0:
+        if progress:
+            progress(TpuProgressEvent(95.0, "remux", gop_index.total_frames, gop_index.total_frames, 1.0))
+        _stream_copy_whole(active_src, dst_path, work=work, subtitles=subs, ffmpeg=config.ffmpeg)
+        remaster_s = time.time() - t_remaster
+        if progress:
+            progress(TpuProgressEvent(100.0, "done", gop_index.total_frames, gop_index.total_frames, 0.0))
+        return (
+            TpuRestoreResult(
+                output=str(dst_path),
+                model=f"kiyo-{version}",
+                device=dev_info.summary,
+                duration_s=round(vid_dur, 2),
+                frames=gop_index.total_frames,
+                frames_touched=0,
+                n_tracks=0,
+                n_clips=0,
+                remaster_s=round(remaster_s, 2),
+                total_s=round(time.time() - t0, 2),
+                width=gop_index.width,
+                height=gop_index.height,
+                fps=round(float(gop_index.avg_frame_rate), 3),
+                output_bytes=dst_path.stat().st_size,
+                realtime_ratio=round(vid_dur / max(remaster_s, 1e-3), 3),
+                face_tracks=[],
+                patch="",
+            ),
+            det,
+        )
+
+    if dirty_ratio > 0.85:
+        logger.info("TPU smart-remux: %.1f%% dirty (>85%%); falling back to single-pass full restore", 100.0 * dirty_ratio)
+        return None, det
+
+    # Load restoration models ONCE (lazy-loaded only when mosaics actually exist)
+    if progress:
+        progress(TpuProgressEvent(0.0, "loading_models", 0, dirty_frames))
+    ltx = ltx_restorer
+    if use_ltx and ltx is None:
+        ltx = JaxLtxRestorer(
+            wdir,
+            version=version,
+            strength=config.ltx_strength,
+            quant_mode=config.quant_mode,
+            attention_backend=config.attention_backend,
+            buckets=config.ltx_buckets,
+            dtype=dtype,
+            vae_tile_frames=config.vae_tile_frames,
+        )
+        if config.warm:
+            ltx.warm(CLIP)
+    vsr = restorer
+    if vsr is None and (not use_ltx or config.ltx_min_size > 0.0):
+        vsr = JaxVideoRestorer(
+            wdir,
+            dtype=dtype,
+            buckets=config.vsr_buckets,
+            static_batch=config.vsr_batch,
+            ltx=ltx,
+            ltx_min_size=config.ltx_min_size,
+        )
+        if config.warm:
+            vsr.warm(CANVAS_SIZE, CLIP)
+
+    # Bitrate budget for dirty segments
+    src_bitrate = orig_bitrate or gop_index.bit_rate
+    floor = config.min_bitrate * gop_index.height * gop_index.width / (1920 * 1080)
+    cap = int(min(max(config.bitrate_factor * src_bitrate, floor), config.max_bitrate)) if src_bitrate else None
+    if config.bitrate_mbps:
+        cap = int(config.bitrate_mbps * 1e6)
+
+    t_split = time.time()
+    raw_parts = extract_gop_spans(active_src, gop_index, segments, work / "gop_raw")
+    logger.info("TPU smart-remux: extracted %d GOP span(s) in %.2fs", len(raw_parts), time.time() - t_split)
+
+    restored_dir = work / "gop_restored"
+    restored_dir.mkdir(parents=True, exist_ok=True)
+    final_parts: list[Path] = []
+    dirty_done = 0
+    t_dirty_start = time.time()
+    last_log = [0.0]
+
+    def _on_dirty_frames(cnt: int) -> None:
+        nonlocal dirty_done
+        dirty_done += cnt
+        now = time.time()
+        if progress and (now - last_log[0] > 2.0 or dirty_done >= dirty_frames):
+            last_log[0] = now
+            rate = dirty_done / max(now - t_dirty_start, 1e-3)
+            eta = max(0.0, dirty_frames - dirty_done) / max(rate, 1e-3)
+            progress(TpuProgressEvent(min(100.0, 100.0 * dirty_done / max(dirty_frames, 1)), "remaster", dirty_done, dirty_frames, eta))
+
+    total_touched = 0
+    total_tracks = 0
+    total_clips = 0
+    all_faces: list[tuple[int, int]] = []
+    dirty_idx = 0
+    for seg_i, (seg, raw_part) in enumerate(zip(segments, raw_parts)):
+        if seg.kind == "clean":
+            final_parts.append(raw_part)
+            continue
+        dirty_idx += 1
+        out_part = restored_dir / f"seg_{seg_i:04d}_restored.mp4"
+        logger.info(
+            "TPU smart-remux: restoring dirty span %d/%d (frames %d..%d, %d frames / %.1fs)",
+            dirty_idx,
+            n_dirty,
+            seg.start_frame,
+            seg.end_frame,
+            seg.n_frames,
+            seg.n_frames / max(float(gop_index.avg_frame_rate), 1e-3),
+        )
+        touched_n, tracks_n, clips_n, faces = _restore_dirty_segment(
+            raw_part,
+            out_part,
+            seg_n_frames=seg.n_frames,
+            seg_start_frame=seg.start_frame,
+            gop_index=gop_index,
+            stride=stride,
+            cap=cap,
+            config=config,
+            det=det,
+            vsr=vsr,
+            ltx=ltx,
+            on_frame_done=_on_dirty_frames,
+        )
+        total_touched += touched_n
+        total_tracks += tracks_n
+        total_clips += clips_n
+        all_faces.extend(faces)
+        final_parts.append(out_part)
+
+    if progress:
+        progress(TpuProgressEvent(99.0, "remux", dirty_done, dirty_frames, 2.0))
+    t_cat = time.time()
+    concat_gop_segments(
+        final_parts,
+        active_src,
+        dst_path,
+        codec_name=gop_index.codec_name,
+        work_dir=work,
+        subtitles=subs,
+        ffmpeg=config.ffmpeg,
+    )
+    logger.info("TPU smart-remux: lossless concat finished in %.2fs", time.time() - t_cat)
+
+    remaster_s = time.time() - t_remaster
+    if progress:
+        progress(TpuProgressEvent(100.0, "done", gop_index.total_frames, gop_index.total_frames, 0.0))
+
+    return (
+        TpuRestoreResult(
+            output=str(dst_path),
+            model=f"kiyo-{version}",
+            device=dev_info.summary,
+            duration_s=round(vid_dur, 2),
+            frames=gop_index.total_frames,
+            frames_touched=total_touched,
+            n_tracks=total_tracks,
+            n_clips=total_clips,
+            remaster_s=round(remaster_s, 2),
+            total_s=round(time.time() - t0, 2),
+            width=gop_index.width,
+            height=gop_index.height,
+            fps=round(float(gop_index.avg_frame_rate), 3),
+            output_bytes=dst_path.stat().st_size,
+            realtime_ratio=round(vid_dur / max(remaster_s, 1e-3), 3),
+            face_tracks=all_faces,
+            patch="",
+        ),
+        det,
     )
 
 

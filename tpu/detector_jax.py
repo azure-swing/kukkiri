@@ -795,6 +795,63 @@ class JaxMosaicDetector:
             batch[idx] = (x - mean) / std
         return batch
 
+    def _decode_batch_outputs(
+        self,
+        dets: np.ndarray,
+        scores: np.ndarray,
+        cls_ids: np.ndarray,
+        keep: np.ndarray,
+        masks: np.ndarray,
+        n: int,
+        orig_hw: tuple[int, int],
+    ) -> list[list[Detection]]:
+        H, W = orig_hw
+        selected = _selected_masks(masks, keep[:n])
+        boxes = dets[:n].astype(np.float32, copy=False)
+        cx, cy, bw, bh = boxes[..., 0], boxes[..., 1], boxes[..., 2], boxes[..., 3]
+        x0 = (cx - bw * 0.5) * W
+        y0 = (cy - bh * 0.5) * H
+        x1 = (cx + bw * 0.5) * W
+        y1 = (cy + bh * 0.5) * H
+
+        out: list[list[Detection]] = []
+        for b in range(n):
+            frame_dets: list[Detection] = []
+            for q in np.flatnonzero(keep[b]):
+                frame_dets.append(
+                    Detection(
+                        box=(int(x0[b, q]), int(y0[b, q]), int(x1[b, q]), int(y1[b, q])),
+                        score=float(scores[b, q]),
+                        label=int(cls_ids[b, q]),
+                        mask=next(selected),
+                    )
+                )
+            out.append(frame_dets)
+        return out
+
+    def detect_resized_u8(
+        self,
+        batch_u8: np.ndarray,
+        n: int,
+        orig_hw: tuple[int, int],
+    ) -> list[list[Detection]]:
+        """Detect directly on a pre-resized ``(B, res, res, 3)`` BGR uint8 batch (zero cv2.resize)."""
+        if n <= 0:
+            return []
+        if self.backend_used == "jax":
+            dets, scores, cls_ids, keep, masks = self._runner.run_bgr_u8(batch_u8, self.threshold)
+        else:
+            rgb = batch_u8[..., ::-1].transpose(0, 3, 1, 2).astype(np.float32) / 255.0
+            mean = IMAGENET_MEAN[None, :, None, None]
+            std = IMAGENET_STD[None, :, None, None]
+            outs = self._runner((rgb - mean) / std)
+            dets, labels, masks = _detection_outputs(outs, list(outs.values()))
+            probs = 1.0 / (1.0 + np.exp(-np.clip(labels[:n].astype(np.float32), -60.0, 60.0)))
+            cls_ids = np.argmax(probs, axis=-1)
+            scores = np.max(probs, axis=-1)
+            keep = scores > self.threshold
+        return self._decode_batch_outputs(dets, scores, cls_ids, keep, masks, n, orig_hw)
+
     def detect_frames(self, frames_bgr: list[np.ndarray], batch_size: int = 32) -> list[list[Detection]]:
         """Detect mosaic and face regions on a list of BGR uint8 frames."""
         results: list[list[Detection]] = []
@@ -812,25 +869,5 @@ class JaxMosaicDetector:
                 cls_ids = np.argmax(probs, axis=-1)
                 scores = np.max(probs, axis=-1)
                 keep = scores > self.threshold
-
-            selected = _selected_masks(masks, keep[:n])
-            boxes = dets[:n].astype(np.float32, copy=False)
-            cx, cy, bw, bh = boxes[..., 0], boxes[..., 1], boxes[..., 2], boxes[..., 3]
-            x0 = (cx - bw * 0.5) * W
-            y0 = (cy - bh * 0.5) * H
-            x1 = (cx + bw * 0.5) * W
-            y1 = (cy + bh * 0.5) * H
-
-            for b in range(n):
-                frame_dets: list[Detection] = []
-                for q in np.flatnonzero(keep[b]):
-                    frame_dets.append(
-                        Detection(
-                            box=(int(x0[b, q]), int(y0[b, q]), int(x1[b, q]), int(y1[b, q])),
-                            score=float(scores[b, q]),
-                            label=int(cls_ids[b, q]),
-                            mask=next(selected),
-                        )
-                    )
-                results.append(frame_dets)
+            results.extend(self._decode_batch_outputs(dets, scores, cls_ids, keep, masks, n, (H, W)))
         return results
