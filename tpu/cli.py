@@ -106,10 +106,12 @@ def _cmd_download(args: argparse.Namespace) -> int:
     prompt_shape_holder: list[tuple[int, ...]] = [(1, 1024, 4096)]
     detector_queued = threading.Event()
     vae_queued = threading.Event()
+    restorer_queued = threading.Event()
 
     def _compiler_worker() -> None:
         from kukkiri.geometry import LEAD
         import numpy as np
+        from tpu.basicvsrpp_jax import JaxBasicVSRPP
         from tpu.detector_jax import JaxMosaicDetector
         from tpu.ltx_restorer import precompile_ltx_denoise
         from tpu.ltx_vae import JaxLtxVae
@@ -139,10 +141,17 @@ def _cmd_download(args: argparse.Namespace) -> int:
                     _, onnx_path = item
                     t0 = time.time()
                     det = JaxMosaicDetector(onnx_path, backend="jax", dtype=dtype)
-                    det.warm()
                     del det
                     gc.collect()
                     precompile_done.append(f"detector({time.time() - t0:.1f}s)")
+                elif kind == "restorer":
+                    _, restorer_path = item
+                    t0 = time.time()
+                    vsr = JaxBasicVSRPP(restorer_path, dtype=dtype)
+                    vsr.warm()
+                    del vsr
+                    gc.collect()
+                    precompile_done.append(f"basicvsrpp({time.time() - t0:.1f}s)")
                 elif kind == "vae":
                     _, vae_path = item
                     from tpu.ltx_restorer import pad_len
@@ -186,6 +195,9 @@ def _cmd_download(args: argparse.Namespace) -> int:
         elif key == "detector-restore-b32-fp16.onnx" and not args.ltx_only and not detector_queued.is_set():
             detector_queued.set()
             jobs.put(("detector", path))
+        elif key == "restorer.safetensors" and not args.ltx_only and not restorer_queued.is_set():
+            restorer_queued.set()
+            jobs.put(("restorer", path))
         elif key == "vae.safetensors" and not vae_queued.is_set():
             vae_queued.set()
             jobs.put(("vae", path))

@@ -35,10 +35,12 @@ The last command uses the padded 1920×1088 token grid. For a quick CPU check us
 Open **`tpu/colab_tpu_v6e.ipynb`** in Google Colab (Runtime -> Change runtime type -> **TPU v6e-1**), or run from CLI:
 
 ```bash
-# 0. On Cloud TPU VMs, use v6e-ubuntu-2404 (Python 3.12+) or a Python 3.12 venv via uv.
+# 0. On Cloud TPU v6e VMs (`--version=v2-alpha-tpuv6e`, which ships with Python 3.10),
+#    create a Python 3.12+ venv via uv so you get modern `jax >= 0.12` + `libtpu >= 0.0.53`.
 #    Avoid Python 3.10 + old jax 0.6.x / libtpu 0.0.17 (which can SIGSEGV when compiling Conv layers).
-#    Fast install with uv (~7s):
-#      uv pip install -U "jax[tpu]" -f https://storage.googleapis.com/jax-releases/libtpu_releases.html -r tpu/requirements-tpu.txt
+#    Fast install with uv (~5s):
+#      uv venv --python 3.12 .venv
+#      uv pip install --python .venv/bin/python -U "jax[tpu]" -f https://storage.googleapis.com/jax-releases/libtpu_releases.html -r tpu/requirements-tpu.txt
 
 # 1. Install lightweight non-PyTorch dependencies (Colab TPU already includes jax[tpu])
 pip install -r tpu/requirements-tpu.txt
