@@ -6,39 +6,30 @@ All TPU code is isolated inside this `tpu/` directory so upstream `kukkiri/` fil
 
 ---
 
-## Key TPU v6e Optimizations
+## LTX inference on v6e
 
-1. **48-Layer `jax.lax.scan` + Unified Single-Graph Euler Scan (`tpu/ltx_transformer.py`, `tpu/ltx_restorer.py`)**
-   - Stacks all 48 identical LTX-2.5 DiT blocks along axis 0 on host CPU before upload (eliminating 2x HBM peak during load) and executes them via `jax.lax.scan`.
-   - Unifies no-lead and with-lead inference into a single JIT graph (`lead_strength = 0.0` vs `0.85`), scans the distilled Euler steps via `jax.lax.scan`, generates noise inside XLA, and hoists FP32 3D RoPE outside the Euler loop (computed once on the half-length target grid and mirrored).
-   - Evaluates AdaLN-Single only on the 3 discrete IC-LoRA timestep buckets (~220 KB instead of streaming a 490 MB modulation tensor 48x from HBM).
-   - Fuses self-attention `to_q`/`to_k`/`to_v` into `to_qkv` (and cross-attention `to_k`/`to_v` into `to_kv`) at load time, and shares pre-quantized INT8 activations between QKV/Q and gate logits in `w8a8`.
-2. **INT8 Weight Residency Inside 32 GB HBM + Pallas TPU FlashAttention (`tpu/ops.py`, `tpu/weights.py`)**
-   - Keeps the 22B distilled LTX-2.5 weights in INT8 (~13.4 GB) + 3D VAE in BF16 (~1.5 GB) = **~15 GB total HBM**.
-   - Dispatches self-attention (`head_dim=128`, `T >= 128`) to Pallas TPU `flash_attention` — automatically padding arbitrary resolutions (e.g. `--full-frame` 720p/1080p) to multiples of 128 with `SegmentIds` masking so the `O(T^2)` score matrix (~5.7 GB for 97-frame clips) is never materialized in HBM.
-   - Fits comfortably on a **single TPU v6e-1 (32 GB HBM)** with **zero CPU offload and zero 3-pass staging**.
-   - Supports two matmul modes:
-     - `--quant w8a16` (default): INT8 weights cast to BF16 inside fused XLA matmuls with post-matmul FP32 per-channel scaling (TPU v6e 918 TFLOPS BF16).
-     - `--quant w8a8`: Dynamic per-token INT8 activation quantization (reciprocal multiply, automatic W8A16 fallback for `<= 16` tokens) + native `INT8 x INT8 -> INT32` dot_general (TPU v6e 1836 TOPS INT8 MXU, matching `kukkiri.ltx.Int8Linear`).
-   - Merges `kiyo-ltx-v1.1` LoRA adapters directly into INT8 weights at load time in shape-grouped `jax.vmap` batches (zero runtime LoRA overhead).
-3. **Native NDHWC / NHWC 3D Video VAE with Fused `uint8` I/O (`tpu/ltx_vae.py`)**
-   - Exact JAX port of `CausalVideoAutoencoder` (170 tensors) operating natively in TPU-optimal `NDHWC` layout with pre-transposed `DHWIO` kernels, FP32 `per_channel_statistics`, and `jax.lax.scan`-stacked `res_x` 3D ResBlock stages.
-   - Fuses `uint8 BGR <-> BF16 RGB` conversion and finiteness checks directly inside VAE JIT (4x lower host↔TPU PCIe transfer).
-   - Includes exact causal-aligned temporal tiling (`--vae-tile-frames`) with zero CPU→TPU→CPU round-trip in tiled `decode_bgr_u8`.
-4. **Static Temporal Bucketing + Persistent XLA Cache (`tpu/runtime.py`)**
-   - Clips pad to fixed temporal buckets (`17, 33, 49, 65, 81, 97` for LTX; `16, 32, 64, 96` for BasicVSR++; single `97`-frame bucket for multi-clip `--full-frame` videos) so XLA executables are reused across clips including the final tail clip.
-   - Persistent compilation cache (`--xla-cache`, e.g. on Google Drive in Colab) eliminates recompilation across restarts.
-5. **Native JAX RF-DETR Detector via ONNX-to-JAX Compiler (`tpu/detector_jax.py`)**
-   - Compiles kukkiri's official pre-exported `rfdetr-seg-medium.h16.onnx` (batch=32) directly into a `@jax.jit` TPU BF16 function, with automatic CPU ONNXRuntime fallback (`--detector-backend auto`).
-6. **Pure JAX BasicVSR++ with DCNv2 + Double `lax.scan` (`tpu/basicvsrpp_jax.py`)**
-   - Pure JAX modulated deformable convolution (`deform_conv2d_nhwc`) + `SPyNet` + double `lax.scan` across frames and ResBlocks with fused `uint8 BGR <-> BF16 RGB` I/O inside XLA for small mosaics (`< --ltx-min-size`) or `kiyo-v4` mode.
-   - Tip: pass `--ltx-min-size 0` on TPU v6e to route **all** mosaics straight to LTX-2.5 and skip BasicVSR++ entirely.
-7. **CPU-Optimized FFmpeg Decode/Encode & Full Muxing Parity (`tpu/video_io.py`, `tpu/pipeline.py`)**
-   - Tuned for hardware-codec-free TPU VMs (no NVDEC/NVENC): multi-threaded FFmpeg decode (`-threads`, `-filter_threads`), FFmpeg-side downscaling (`--max-1080p`) and stride decimation (`select`), zero-copy per-frame pipe reads, enlarged Linux pipes (`F_SETPIPE_SZ`), explicit `libx264`/`libx265` thread-pool control (`-x265-params pools=...`), bounded async writer queue, and async decode/encode overlap in `--full-frame`.
-   - Zero-PyTorch section cutting (`--start`/`--duration`), automatic odd-dimension padding, and audio-only AAC transcoding for non-MP4 audio (WMA/Vorbis/DTS/FLAC) with zero video re-encoding.
-   - Reuses `kukkiri.video_io`, `kukkiri.mux.LiveMuxer`, `kukkiri.tracker.GappedTracker`, `kukkiri.geometry`, and `kukkiri.patch` for audio tracks, embedded subtitles (MP4 text / MKV full), SAR, rotation, VFR sync, face-mosaic exclusion, Gaussian local-mean color matching, `--live` HLS streaming, `--patch` delta files, and damaged-file auto-repair.
+The default `--attention auto` uses a forward-only JAX/Pallas TPU kernel for the 128-wide LTX heads. It retries with tiled JAX if the Pallas compiler is unavailable. Explicit `--attention pallas` reports compilation failures directly. Use `--attention jax` to select the portable implementation on the current JAX device. Both paths are in [ltx_attention.py](ltx_attention.py) and require no external FlashAttention package.
 
----
+- At 512×512, 97 frames produce 13 latent frames and 3,328 spatial-temporal tokens per half. Each of the 32 heads sees a combined sequence of 6,656 target and reference tokens. The same kernel handles 1,024 text keys per head.
+- Attention processes 256 queries and 512 keys per tile with FP32 running maxima, denominators and accumulators. The TPU grid parallelizes by batch, head and query tile and streams the key/value tiles through VMEM. Both backends preserve full noncausal attention. Storage for scores stays bounded per tile. Arithmetic still grows quadratically with video sequence length.
+- Length bucketing applies to the 48-layer DiT. Both video halves share one dynamic valid length and one FP32 RoPE grid. Short clips use the minimum `8k+1` VAE length. Extra bucket positions are excluded from attention and removed before the noncausal decoder. The two Euler steps update only the target and reuse the clean reference.
+- The loader memory-maps safetensors, packs QKV/KV directly into scan buffers and merges the 480 released v1.1 LoRA pairs on the device. Sparse and mixed adapters retain the general merge path. The two fixed prompt K/V sets replace the text projections when they fit in the same storage budget. A new prompt, strength or quantization mode requires reloading the restorer.
+- `--quant w8a16` keeps INT8 weights and uses floating point activations. `--quant w8a8` also quantizes activations per token above 16 rows and accumulates into INT32. The feed-forward layer tiles long sequences to bound its expanded activations.
+- The VAE keeps temporal overlap and FP32 blending on the device. Tiling changes available temporal context. Full-frame mode defaults to a 40-frame tile budget, aligned to the causal grid. Set `--vae-tile-frames` to at least 97 for an untiled standard full-frame clip if memory permits.
+- RF-DETR compiles the release ONNX graph with JAX and transfers a detection summary plus packed masks for threshold hits in pages of 128. `--detector-backend ort` uses ONNX Runtime on CPU. BF16 scores and masks can differ near decision thresholds.
+- `--ltx-min-size 0` routes every eligible crop to LTX and skips loading BasicVSR++. `--full-frame` skips detection. FFmpeg decoding and encoding run on CPU. Only the 12 overlapping full-frame samples are blended in FP32.
+
+## Check the attention kernels without weights
+
+Run these commands on the target device from the repository root. The benchmark warms each executable, synchronizes every timed call, and compares sampled rows with an independent FP32 calculation over all keys. It reports compiler temporary bytes when the backend provides them. Those bytes exclude the rest of the model and allocator overhead.
+
+```bash
+python -m tpu benchmark-attention --attention pallas --frames 97 --runs 5
+python -m tpu benchmark-attention --attention jax --frames 97 --runs 5
+python -m tpu benchmark-attention --attention pallas --width 1920 --height 1080 --frames 97 --runs 3
+```
+
+The last command uses the padded 1920×1088 token grid. For a quick CPU check use `--attention jax --heads 1 --frames 9`. The CPU tests exercise Pallas in interpret mode. Release-weight smoke tests are separate. TPU throughput and peak HBM depend on the device, runtime and video dimensions. Use the model benchmark below to measure the full restoration call. Large full-frame clips may require a smaller tile or resolution.
 
 ## Quick Start (Colab TPU v6e / Cloud TPU VM)
 
@@ -80,15 +71,17 @@ python -m tpu restore input.mkv -o restored.mkv \
 | File | Purpose |
 | :--- | :--- |
 | `tpu/runtime.py` | TPU v6e detection, HBM probing, persistent XLA cache, static frame bucketing |
-| `tpu/ops.py` | W8A16/W8A8 linear, RMSNorm, PixelNorm, fused SDPA, NDHWC CausalConv3D, pure JAX `grid_sample` & DCNv2 |
+| `tpu/ops.py` | W8A16/W8A8 linear, RMSNorm, PixelNorm, NDHWC CausalConv3D, pure JAX `grid_sample` & DCNv2 |
 | `tpu/weights.py` | Zero-PyTorch safetensors loader (native BF16 bitcast) + JAX LoRA merging & INT8 requantization |
 | `tpu/ltx_vae.py` | Pure JAX `CausalVideoAutoencoder` (3D Encoder + Decoder + temporal tiling) |
+| `tpu/ltx_attention.py` | Noncausal LTX attention in Pallas and portable JAX |
+| `tpu/benchmark_attention.py` | Weight-free timing and sampled FP32 reference check |
 | `tpu/ltx_transformer.py` | Pure JAX LTX-2.5 22B Video-Only DiT (`lax.scan` 48 blocks, 3D Split RoPE, CA-AdaLN, Gated Attention) |
 | `tpu/ltx_restorer.py` | IC-LoRA 2-step Euler diffusion restorer with lead-frame seam conditioning & static bucketing |
 | `tpu/basicvsrpp_jax.py` | Pure JAX BasicVSR++ (`kiyo-v4`) with SPyNet + pure JAX DCNv2 + double `lax.scan` |
 | `tpu/detector_jax.py` | ONNX-to-JAX static graph compiler for official RF-DETR FP16 ONNX + CPU ORT fallback |
 | `tpu/video_io.py` | Zero-PyTorch FFmpeg frame store, multi-core encoder, section cutting, repair, and `LiveMuxer` integration |
 | `tpu/pipeline.py` | Full end-to-end streaming restoration pipeline (detect, track, route, restore, color-match, blend, mux) |
-| `tpu/cli.py` | CLI (`check`, `download-weights`, `benchmark`, `restore`) |
+| `tpu/cli.py` | CLI (`check`, `download-weights`, `benchmark-attention`, `benchmark`, `restore`) |
 | `tpu/colab_tpu_v6e.ipynb` | Ready-to-run Google Colab TPU v6e notebook with Drive caching |
-| `tpu/tests/` | Unit & numerical parity tests (`test_ops_and_models.py`, `test_e2e_pipeline.py`) |
+| `tpu/tests/` | Numerical, JIT, Pallas interpreter and FFmpeg regression tests |

@@ -115,6 +115,8 @@ def _eval_onnx_node(
             to_dt = compute_dtype
         if isinstance(x, np.ndarray) and to_dt in (jnp.int32, jnp.int64):
             return [x.astype(np.int64)]
+        if to_dt == jnp.int64 and not jax.config.x64_enabled:
+            to_dt = jnp.int32
         return [jnp.asarray(x).astype(to_dt)]
 
     if op == "Shape":
@@ -323,6 +325,10 @@ def _eval_onnx_node(
         return [np.logical_not(x) if isinstance(x, np.ndarray) else jnp.logical_not(jnp.asarray(x))]
 
     if op == "Where":
+        # RF-DETR builds Expand shapes from ConstantOfShape -> Equal -> Where.
+        # A jnp.where here would turn a static shape into a tracer under jit.
+        if all(isinstance(a, (np.ndarray, np.generic)) for a in inputs):
+            return [np.where(*inputs)]
         return [jnp.where(jnp.asarray(inputs[0]), jnp.asarray(inputs[1]), jnp.asarray(inputs[2]))]
 
     if op == "Clip":
@@ -557,11 +563,11 @@ def _eval_onnx_node(
             vals, idxs = lax.top_k(x_t if largest else -x_t, k)
             if not largest:
                 vals = -vals
-            return [jnp.moveaxis(vals, -1, axis), jnp.moveaxis(idxs.astype(jnp.int64), -1, axis)]
+            return [jnp.moveaxis(vals, -1, axis), jnp.moveaxis(idxs, -1, axis)]
         vals, idxs = lax.top_k(x if largest else -x, k)
         if not largest:
             vals = -vals
-        return [vals, idxs.astype(jnp.int64)]
+        return [vals, idxs]
 
     if op == "Einsum":
         eq = attrs["equation"]
@@ -570,6 +576,46 @@ def _eval_onnx_node(
         return [jnp.einsum(eq, *arrs, preferred_element_type=jnp.float32).astype(compute_dtype)]
 
     raise NotImplementedError(f"ONNX op {op!r} is not implemented in the JAX ONNX compiler")
+
+
+def _detection_outputs(names, values):
+    outputs = dict(zip(names, values))
+    if "dets" in outputs and "labels" in outputs:
+        return outputs["dets"], outputs["labels"], outputs.get("masks")
+    return values[0], values[1], values[2] if len(values) > 2 else None
+
+
+@jax.jit
+def _pack_masks(masks, ids):
+    # One fixed gather shape for all hit counts. Pack only the selected cells,
+    # without converting the full [32, 200, 96, 96] logits to FP32 on the host.
+    h, w = masks.shape[-2:]
+    selected = masks.reshape(-1, h * w)[ids]
+    return jnp.packbits(selected > 0, axis=-1)
+
+
+def _selected_masks(masks, keep: np.ndarray):
+    """Yield masks in frame/query order. A page is a transfer size, never a detection cap."""
+    ids = np.flatnonzero(keep)
+    if masks is None:
+        for _ in ids:
+            yield None
+        return
+    h, w = masks.shape[-2:]
+    if isinstance(masks, np.ndarray):
+        flat = masks.reshape(-1, h, w)
+        for idx in ids:
+            yield flat[idx] > 0
+        return
+    page = np.zeros(128, dtype=np.int32)
+    for start in range(0, len(ids), len(page)):
+        chunk = ids[start : start + len(page)]
+        page[:len(chunk)] = chunk
+        packed = np.asarray(_pack_masks(masks, page))[:len(chunk)]
+        cells = np.unpackbits(packed, axis=-1, count=h * w).view(np.bool_)
+        for mask in cells.reshape(-1, h, w):
+            # A track may retain one mask long after the rest of the batch is gone.
+            yield mask.copy()
 
 
 class _OnnxJaxRunner:
@@ -604,7 +650,7 @@ class _OnnxJaxRunner:
         # Pre-parse node metadata once
         self.nodes = [(n.op_type, list(n.input), list(n.output), _attr_map(n)) for n in self.graph.node]
         self._compiled = jax.jit(self._forward)
-        self._compiled_u8 = jax.jit(self._forward_bgr_u8)
+        self._compiled_u8 = jax.jit(self._detect_bgr_u8)
 
     def _forward(self, x: jax.Array, params: dict[str, jax.Array]) -> tuple[jax.Array, ...]:
         env: dict[str, Any] = {**self.static_init, **params, self.input_name: x}
@@ -630,10 +676,17 @@ class _OnnxJaxRunner:
         outs = jax.block_until_ready(outs)
         return {name: np.asarray(val.astype(jnp.float32)) for name, val in zip(self.output_names, outs)}
 
-    def run_bgr_u8(self, x_bgr_u8: np.ndarray | jax.Array) -> dict[str, np.ndarray]:
-        outs = self._compiled_u8(jnp.asarray(x_bgr_u8, dtype=jnp.uint8), self.params)
-        outs = jax.block_until_ready(outs)
-        return {name: np.asarray(val.astype(jnp.float32)) for name, val in zip(self.output_names, outs)}
+    def _detect_bgr_u8(self, x, params, threshold):
+        dets, labels, masks = _detection_outputs(self.output_names, self._forward_bgr_u8(x, params))
+        probs = jax.nn.sigmoid(jnp.clip(labels.astype(jnp.float32), -60.0, 60.0))
+        scores = jnp.max(probs, axis=-1)
+        return (dets.astype(jnp.float32), scores, jnp.argmax(probs, axis=-1), scores > threshold), masks
+
+    def run_bgr_u8(self, x_bgr_u8, threshold):
+        summary, masks = self._compiled_u8(x_bgr_u8, self.params, np.float32(threshold))
+        # Only the small detection summary crosses the bus here. Keep the logits
+        # on device until the caller requests the surviving masks.
+        return (*jax.device_get(summary), masks)
 
 
 class _OnnxOrtRunner:
@@ -660,7 +713,7 @@ class _OnnxOrtRunner:
     def __call__(self, x_nchw: np.ndarray) -> dict[str, np.ndarray]:
         dt = np.float16 if "float16" in self.input_type else np.float32
         outs = self.sess.run(self.output_names, {self.input_name: np.ascontiguousarray(x_nchw, dtype=dt)})
-        return {name: np.asarray(val, dtype=np.float32) for name, val in zip(self.output_names, outs)}
+        return dict(zip(self.output_names, outs))
 
 
 class JaxMosaicDetector:
@@ -689,7 +742,7 @@ class JaxMosaicDetector:
                 runner = _OnnxJaxRunner(self.onnx_path, self.dtype)
                 # Trace + compile once on a dummy static uint8 BGR batch
                 dummy_u8 = np.zeros((runner.batch_size, runner.resolution, runner.resolution, 3), dtype=np.uint8)
-                _ = runner.run_bgr_u8(dummy_u8)
+                _ = runner.run_bgr_u8(dummy_u8, self.threshold)
                 self._runner = runner
                 self.batch_size = runner.batch_size
                 self.resolution = runner.resolution
@@ -751,23 +804,17 @@ class JaxMosaicDetector:
             n = len(chunk)
             H, W = chunk[0].shape[:2]
             if self.backend_used == "jax":
-                outs = self._runner.run_bgr_u8(self._preprocess_u8(chunk))
+                dets, scores, cls_ids, keep, masks = self._runner.run_bgr_u8(self._preprocess_u8(chunk), self.threshold)
             else:
                 outs = self._runner(self._preprocess(chunk))
+                dets, labels, masks = _detection_outputs(outs, list(outs.values()))
+                probs = 1.0 / (1.0 + np.exp(-np.clip(labels[:n].astype(np.float32), -60.0, 60.0)))
+                cls_ids = np.argmax(probs, axis=-1)
+                scores = np.max(probs, axis=-1)
+                keep = scores > self.threshold
 
-            # Resolve output names ("dets", "labels", "masks") cleanly
-            dets = outs.get("dets")
-            labels = outs.get("labels")
-            masks = outs.get("masks")
-            if dets is None or labels is None:
-                vals = list(outs.values())
-                dets, labels = vals[0], vals[1]
-                masks = vals[2] if len(vals) > 2 else None
-
-            probs = 1.0 / (1.0 + np.exp(-np.clip(labels[:n], -60.0, 60.0)))
-            cls_ids = np.argmax(probs, axis=-1)
-            scores = np.max(probs, axis=-1)
-            boxes = dets[:n]
+            selected = _selected_masks(masks, keep[:n])
+            boxes = dets[:n].astype(np.float32, copy=False)
             cx, cy, bw, bh = boxes[..., 0], boxes[..., 1], boxes[..., 2], boxes[..., 3]
             x0 = (cx - bw * 0.5) * W
             y0 = (cy - bh * 0.5) * H
@@ -775,16 +822,14 @@ class JaxMosaicDetector:
             y1 = (cy + bh * 0.5) * H
 
             for b in range(n):
-                keep = np.nonzero(scores[b] > self.threshold)[0]
                 frame_dets: list[Detection] = []
-                for q in keep:
-                    mk = (masks[b, q] > 0) if masks is not None else None
+                for q in np.flatnonzero(keep[b]):
                     frame_dets.append(
                         Detection(
                             box=(int(x0[b, q]), int(y0[b, q]), int(x1[b, q]), int(y1[b, q])),
                             score=float(scores[b, q]),
                             label=int(cls_ids[b, q]),
-                            mask=mk.copy() if mk is not None else None,
+                            mask=next(selected),
                         )
                     )
                 results.append(frame_dets)

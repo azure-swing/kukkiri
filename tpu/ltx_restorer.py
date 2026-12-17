@@ -1,17 +1,19 @@
 """Pure JAX IC-LoRA diffusion restorer (kiyo-ltx-v1.1 / kiyo-ltx-v1) for Google TPU v6e.
 
-Implements the exact inference pipeline from ``kukkiri.ltx.LtxRestorer`` without PyTorch:
+Implements the inference pipeline from ``kukkiri.ltx.LtxRestorer`` without PyTorch:
 - BGR uint8 -> RGB [-1, 1] -> Causal 3D VAE encode (NDHWC)
 - IC-LoRA Reference-Video Conditioning (concatenated clean reference tokens)
 - Optional seam lead-frame conditioning (``VideoConditionByLatentIndex``, strength=0.85)
 - 2-step distilled Euler sampler (``SIGMAS = (1.0, 0.725, 0.0)``)
-- Static temporal bucketing (17, 33, 49, 65, 81, 97 frames) to eliminate XLA recompilations
+- Static temporal bucketing (17, 33, 49, 65, 81, 97 frames) for DiT executable reuse
 """
 
 from __future__ import annotations
 
 import logging
 import time
+from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import jax
@@ -20,7 +22,14 @@ import numpy as np
 
 from kukkiri.geometry import CLIP, LEAD
 from kukkiri.weights import adapter_extra, lora_path, ltx_paths
-from tpu.ltx_transformer import LtxTransformerConfig, load_ltx_transformer_params, precompute_rope_freqs, x0_predict
+from tpu.ltx_attention import AttentionBackend
+from tpu.ltx_transformer import (
+    LtxTransformerConfig,
+    cache_prompt_kv,
+    load_ltx_transformer_params,
+    precompute_rope_freqs,
+    x0_predict,
+)
 from tpu.ltx_vae import JaxLtxVae
 from tpu.ops import QuantMode
 from tpu.runtime import DEFAULT_LTX_FRAME_BUCKETS, preferred_compute_dtype, select_bucket
@@ -91,13 +100,15 @@ def _denoise_core(
     params: dict,
     cfg: LtxTransformerConfig,
     quant_mode: QuantMode,
+    *,
+    valid_tokens: jax.Array | None = None,
 ) -> jax.Array:
     """Unified JIT-compiled IC-LoRA Euler denoising loop on TPU.
 
     Uses a single static graph for both no-lead (``lead_strength=0.0``) and with-lead
     (``lead_strength=0.85``) clips, scans the Euler steps via ``jax.lax.scan`` (4x fewer
     compiled 48-block scan bodies per bucket), precomputes FP32 3D RoPE once on the
-    half-length target grid and mirrors it for reference tokens, generates initial noise
+    half-length target grid and reuses it for reference tokens, generates initial noise
     inside XLA, and passes compact 3-segment AdaLN timesteps (~220 KB instead of 490 MB).
     """
     b, f_lat, h_lat, w_lat, c = ref_latent_ndhwc.shape
@@ -110,47 +121,32 @@ def _denoise_core(
     n_lead = lead_tokens.shape[1]
     pos_single = _video_positions_jax(b, f_lat, h_lat, w_lat, fps=FPS, causal_fix=True)
 
-    # Precompute FP32 3D RoPE once on pos_single and mirror across [target, ref] (4x less trig work)
-    cos_single, sin_single = precompute_rope_freqs(pos_single, cfg, jnp.float32)
-    pe = (
-        jnp.concatenate([cos_single, cos_single], axis=1),
-        jnp.concatenate([sin_single, sin_single], axis=1),
-    )
+    pe = precompute_rope_freqs(pos_single, cfg, jnp.float32)
 
     # Target initial clean latent & denoise mask
     lead_str_f32 = lead_strength.astype(jnp.float32)
     tgt_clean = jnp.zeros((b, n_tgt, c), dtype=dtype).at[:, :n_lead].set(lead_tokens.astype(dtype))
     tgt_mask = jnp.ones((b, n_tgt, 1), dtype=jnp.float32).at[:, :n_lead].set(1.0 - lead_str_f32)
 
-    # Keyframes mask marks only target's first latent frame (not reference tokens)
-    kf_tgt = jnp.zeros((b, n_tgt, 1), dtype=jnp.float32).at[:, :tokens_per_frame].set(1.0)
-    kf_ref = jnp.zeros((b, n_tgt, 1), dtype=jnp.float32)
-    keyframes_mask = jnp.concatenate([kf_tgt, kf_ref], axis=1)
-
-    # Concatenate target + reference conditioning tokens (IC-LoRA)
-    ref_mask = jnp.zeros((b, n_tgt, 1), dtype=jnp.float32)
-    clean_latent = jnp.concatenate([tgt_clean, ref_tokens], axis=1)
-    denoise_mask = jnp.concatenate([tgt_mask, ref_mask], axis=1)
-    positions = jnp.concatenate([pos_single, pos_single], axis=2)
+    # Only the first target frame receives a keyframe embedding.
+    tok_idx = jnp.arange(2 * n_tgt, dtype=jnp.int32)
+    keyframes_mask = (tok_idx < tokens_per_frame)[None, :, None]
 
     # Boolean masks for compact 3-segment AdaLN modulation (lead / target / ref)
-    tok_idx = jnp.arange(2 * n_tgt, dtype=jnp.int32)
     is_lead = jnp.broadcast_to((tok_idx < n_lead)[None, :, None], (b, 2 * n_tgt, 1))
     is_ref = jnp.broadcast_to((tok_idx >= n_tgt)[None, :, None], (b, 2 * n_tgt, 1))
 
-    # Generate Gaussian noise inside XLA (zero eager host dispatch) and lerp(clean, noise, denoise_mask)
-    noise_tokens = jax.random.normal(rng_key, (b, 2 * n_tgt, c), dtype=jnp.float32)
-    latent = (
-        clean_latent.astype(jnp.float32) * (1.0 - denoise_mask)
-        + noise_tokens * denoise_mask
-    ).astype(dtype)
+    # Reference tokens stay clean across Euler steps. Generate and carry only
+    # the target half, and reuse the reference directly on each model call.
+    noise_tokens = jax.random.normal(rng_key, (b, n_tgt, c), dtype=jnp.float32)
+    latent = (tgt_clean.astype(jnp.float32) * (1.0 - tgt_mask) + noise_tokens * tgt_mask).astype(dtype)
 
     # Scan distilled Euler steps via jax.lax.scan: SIGMAS = (1.0, 0.725, 0.0)
     sigmas_cur = jnp.asarray(SIGMAS[:-1], dtype=jnp.float32)
     sigmas_next = jnp.asarray(SIGMAS[1:], dtype=jnp.float32)
 
     def _euler_step(carry_latent, step_sigmas):
-        sigma_val, sigma_next = step_sigmas
+        sigma_val, sigma_next, prompt_kv = step_sigmas
         sigma_vec = jnp.full((b,), sigma_val, dtype=jnp.float32)
         ts_values_3 = jnp.stack(
             [
@@ -161,9 +157,9 @@ def _denoise_core(
             axis=1,
         )
         denoised = x0_predict(
-            carry_latent,
-            positions,
-            denoise_mask,
+            jnp.concatenate([carry_latent, ref_tokens], axis=1),
+            pos_single,
+            tgt_mask,
             sigma_vec,
             context,
             keyframes_mask,
@@ -172,11 +168,14 @@ def _denoise_core(
             quant_mode=quant_mode,
             ts_segments=(ts_values_3, is_lead, is_ref),
             pe=pe,
+            valid_tokens=valid_tokens,
+            output_length=n_tgt,
+            prompt_kv=prompt_kv,
         )
         # post_process_latent: clamp conditioned positions back to clean_latent
         denoised = (
-            denoised.astype(jnp.float32) * denoise_mask
-            + clean_latent.astype(jnp.float32) * (1.0 - denoise_mask)
+            denoised.astype(jnp.float32) * tgt_mask
+            + tgt_clean.astype(jnp.float32) * (1.0 - tgt_mask)
         ).astype(dtype)
 
         # EulerDiffusionStep
@@ -185,11 +184,9 @@ def _denoise_core(
         next_latent = (carry_latent.astype(jnp.float32) + velocity * dt).astype(dtype)
         return next_latent, None
 
-    latent, _ = jax.lax.scan(_euler_step, latent, (sigmas_cur, sigmas_next))
+    latent, _ = jax.lax.scan(_euler_step, latent, (sigmas_cur, sigmas_next, params.get("prompt_kv")))
 
-    # Clear reference conditioning tokens and unpatchify back to (B, F', H', W', C)
-    out_tokens = latent[:, :n_tgt]
-    return _unpatchify_latent_ndhwc(out_tokens, f_lat, h_lat, w_lat)
+    return _unpatchify_latent_ndhwc(latent, f_lat, h_lat, w_lat)
 
 
 class JaxLtxRestorer:
@@ -210,10 +207,15 @@ class JaxLtxRestorer:
         strength: float = 1.0,
         adapter: Path | None = None,
         quant_mode: QuantMode = "w8a16",
+        attention_backend: AttentionBackend = "auto",
         buckets: tuple[int, ...] = DEFAULT_LTX_FRAME_BUCKETS,
         dtype: jnp.dtype | None = None,
         vae_tile_frames: int = 0,
     ) -> None:
+        if attention_backend not in ("auto", "jax", "pallas"):
+            raise ValueError(f"Unknown LTX attention backend {attention_backend!r}")
+        if attention_backend == "pallas" and jax.default_backend() != "tpu":
+            raise ValueError("--attention pallas requires a TPU")
         self.weights_dir = Path(weights_dir)
         self.version = version
         self.strength = strength
@@ -234,18 +236,40 @@ class JaxLtxRestorer:
             adapter=adapter_arg,
             dtype=self.dtype,
         )
+        self.tr_params = cache_prompt_kv(self.tr_params, self.context, SIGMAS[:-1], self.cfg, self.quant_mode)
         self.vae = JaxLtxVae(vae_path, dtype=self.dtype)
 
-        # Single unified JIT graph handles both no-lead (lead_strength=0.0) and with-lead (0.85)
-        self._denoise_jit = jax.jit(
-            lambda ref, lead, lstr, rkey, ctx, p: _denoise_core(
-                ref, lead, lstr, rkey, ctx, p, self.cfg, self.quant_mode
-            )
-        )
+        self._auto_attention = attention_backend == "auto"
+        if self._auto_attention:
+            attention_backend = "pallas" if jax.default_backend() == "tpu" and self.cfg.attention_head_dim == 128 else "jax"
+        self._set_attention_backend(attention_backend)
         self._rng_key = jax.random.PRNGKey(SEED)
         self._lead_strength_zero = jnp.float32(0.0)
         self._lead_strength_active = jnp.float32(LEAD_STRENGTH)
         self._zero_lead_cache: dict[tuple[int, int, int, int, int], jax.Array] = {}
+
+    def _set_attention_backend(self, backend: AttentionBackend) -> None:
+        self.cfg = replace(self.cfg, attention_backend=backend)
+        self._denoise_jit = jax.jit(partial(_denoise_core, cfg=self.cfg, quant_mode=self.quant_mode))
+        logger.info("TPU LTX attention backend: %s", backend)
+
+    def _denoise(self, ref, lead, strength, valid_tokens):
+        args = (ref, lead, strength, self._rng_key, self.context, self.tr_params)
+        try:
+            return self._denoise_jit(*args, valid_tokens=valid_tokens)
+        except Exception as error:
+            # Pallas can fail at lowering, after tracing the attention function.
+            # Retry once with the streaming JAX loop only for compiler errors.
+            if not self._auto_attention or self.cfg.attention_backend != "pallas":
+                raise
+            detail = f"{type(error).__module__} {error}".lower()
+            if not any(tag in detail for tag in ("pallas", "mosaic", "prefetchscalargridspec", "compilerparams")):
+                raise
+            if any(tag in detail for tag in ("resource_exhausted", "out of memory", "hbm allocation")):
+                raise
+            logger.warning("TPU attention kernel unavailable, switching to tiled JAX: %s", error)
+            self._set_attention_backend("jax")
+            return self._denoise_jit(*args, valid_tokens=valid_tokens)
 
     def warm(self, n_frames: int = CLIP) -> None:
         """Pre-compile the primary clip bucket (unified graph + lead VAE encoder)."""
@@ -263,25 +287,32 @@ class JaxLtxRestorer:
     def restore_canvas(self, crops: np.ndarray, lead: np.ndarray | None = None) -> np.ndarray:
         """Restore a BGR uint8 clip ``(N, H, W, 3)`` using LTX-2.5 on TPU.
 
-        Pads temporally to the smallest static bucket (``17/33/49/65/81/97``) so XLA
-        reuses compiled executables across clips of varying length.
+        Only the transformer is bucketed. The VAE sees the same 8k+1 frames as the
+        original model, including on a short final clip of a long video.
         """
         t0 = time.time()
         x_bgr = np.ascontiguousarray(crops, dtype=np.uint8)
+        if x_bgr.ndim != 4 or x_bgr.shape[-1] != 3 or not x_bgr.size:
+            raise ValueError("LTX expects a nonempty (N, H, W, 3) BGR clip")
         n, h, w = x_bgr.shape[:3]
         if h % SCALE_HW != 0 or w % SCALE_HW != 0:
             raise ValueError(f"LTX canvas spatial size must be divisible by {SCALE_HW}, got {h}x{w}")
 
-        # Pad to 8k+1, and snap to static bucket whenever buckets are configured (512x512 or --full-frame)
+        # The decoder is noncausal. Feeding it inactive bucket frames would
+        # change real frames even if the transformer's keys were masked.
         min_m = pad_len(n)
-        m = select_bucket(min_m, self.buckets) if self.buckets else min_m
-        if m > n:
-            pad_frames = np.repeat(x_bgr[-1:], m - n, axis=0)
-            x_bgr = np.concatenate([x_bgr, pad_frames], axis=0)
+        m = select_bucket(min_m, self.buckets)
+        if min_m > n:
+            padded = np.empty((min_m, h, w, 3), dtype=np.uint8)
+            padded[:n] = x_bgr
+            padded[n:] = x_bgr[-1]
+            x_bgr = padded
 
-        # Fused uint8 BGR -> BF16 RGB [-1, 1] inside VAE JIT (4x less Host->TPU transfer)
         ref_latent = self.vae.encode_bgr_u8(x_bgr[None], temporal_tile_frames=self.vae_tile_frames)
-        b, f_lat, h_lat, w_lat, c = ref_latent.shape
+        b, valid_f, h_lat, w_lat, c = ref_latent.shape
+        f_lat = (m - 1) // SCALE_T + 1
+        if f_lat > valid_f:
+            ref_latent = jnp.pad(ref_latent, ((0, 0), (0, f_lat - valid_f), (0, 0), (0, 0), (0, 0)))
         lead_f_lat = min((LEAD - 1) // SCALE_T + 1, f_lat)
 
         if lead is not None:
@@ -298,9 +329,10 @@ class JaxLtxRestorer:
                 self._zero_lead_cache[zkey] = lead_latent
             lead_strength = self._lead_strength_zero
 
-        out_latent = self._denoise_jit(ref_latent, lead_latent, lead_strength, self._rng_key, self.context, self.tr_params)
+        valid_tokens = np.int32(valid_f * h_lat * w_lat)
+        out_latent = self._denoise(ref_latent, lead_latent, lead_strength, valid_tokens)[:, :valid_f]
 
-        tile_lat = (self.vae_tile_frames - 1) // 8 + 1 if self.vae_tile_frames > 0 else 0
+        tile_lat = max(3, (self.vae_tile_frames + 7) // 8) if self.vae_tile_frames > 0 else 0
         out_bgr_full, is_finite = self.vae.decode_bgr_u8(out_latent, temporal_tile_latents=tile_lat)
 
         if not is_finite:

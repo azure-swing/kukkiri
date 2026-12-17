@@ -23,7 +23,6 @@ from tpu.ops import (
     quantized_linear,
     quantized_linear_prequant,
     rms_norm,
-    sdpa,
 )
 from tpu.runtime import DEFAULT_LTX_FRAME_BUCKETS, select_bucket
 
@@ -343,6 +342,31 @@ def test_ltx_transformer_compact_ts_and_qkv_fusion_parity():
     )
     assert np.allclose(np.asarray(ref_out), np.asarray(opt_out), atol=1e-4, rtol=1e-4)
 
+    # Run both denoising steps. Both target and reference padding must be
+    # invisible even if a padded latent contains large nonzero values.
+    from tpu.ltx_restorer import _denoise_core
+
+    @jax.jit
+    def run(ref, valid, strength, weights):
+        return _denoise_core(
+            ref, ref[:, :1], strength, jax.random.PRNGKey(42), ctx,
+            weights, cfg, "w8a16", valid_tokens=valid,
+        )
+
+    from tpu.ltx_transformer import cache_prompt_kv
+
+    cached = cache_prompt_kv(params_fused, ctx, (1.0, 0.725), cfg, "w8a16")
+    assert "to_kv" not in cached["blocks"]["attn2"]
+    assert cached["prompt_kv"][0].shape == (2, 2, 1, 6, 64)
+    assert not np.array_equal(cached["prompt_kv"][0][0], cached["prompt_kv"][0][1])
+    ref = tokens[:, :8].reshape(1, 2, 2, 2, 8)
+    padded = jnp.pad(ref, ((0, 0), (0, 3), (0, 0), (0, 0), (0, 0)), constant_values=500)
+    for strength in (0.0, 0.85):
+        expected = run(ref, 8, strength, params_fused)
+        actual = run(padded, 8, strength, params_fused)[:, :2]
+        np.testing.assert_allclose(run(ref, 8, strength, cached), expected, atol=1e-4, rtol=1e-4)
+        np.testing.assert_allclose(actual, expected, atol=1e-4, rtol=1e-4)
+
 
 def test_vae_temporal_tiling_exact_alignment():
     """Verify temporal tiling enforces 8k+1 encode lengths and exact 0-frame-shift decode alignment."""
@@ -385,7 +409,7 @@ def test_vae_temporal_tiling_exact_alignment():
     vae._encode_jit = _mock_enc
     vae._decode_jit = _mock_dec
 
-    # 97-frame clip with tile_frames=40 -> f_lat=13, tile_lat=6
+    # 97-frame clip with tile_frames=40 -> f_lat=13, tile_lat=5
     f_total = 97
     t_vals = jnp.arange(f_total, dtype=jnp.float32)[None, :, None, None, None]
     vid_in = jnp.broadcast_to(t_vals, (1, f_total, 32, 32, 3))
@@ -455,63 +479,6 @@ def test_quantized_linear_prequant_and_small_row_fallback():
     y_s_w8a8 = quantized_linear(x_small, w_i8, w_sc, bias, mode="w8a8")
     y_s_w8a16 = quantized_linear(x_small, w_i8, w_sc, bias, mode="w8a16")
     assert np.allclose(np.asarray(y_s_w8a8), np.asarray(y_s_w8a16), atol=1e-6)
-
-
-def test_pallas_flash_attention_non128_padding_and_segment_ids(monkeypatch):
-    """Verify _pallas_tpu_flash_attention pads non-128 seq lengths and masks padded KVs via SegmentIds."""
-    import sys
-    import types
-    from tpu import ops as tpu_ops
-
-    rng = np.random.default_rng(13)
-    # 135 tokens (non-multiple of 128, simulating --full-frame arbitrary resolution)
-    q = jnp.asarray(rng.standard_normal((1, 135, 2, 128)).astype(np.float32))
-    k = jnp.asarray(rng.standard_normal((1, 135, 2, 128)).astype(np.float32))
-    v = jnp.asarray(rng.standard_normal((1, 135, 2, 128)).astype(np.float32))
-    scale = 1.0 / np.sqrt(128.0)
-
-    captured: dict = {}
-
-    class _BlockSizes:
-        def __init__(self, **kw):
-            captured["block_sizes"] = kw
-
-    class _SegmentIds:
-        def __init__(self, q, kv):
-            self.q = q
-            self.kv = kv
-
-    def _fake_flash_attention(q_t, k_t, v_t, *, segment_ids=None, causal=False, sm_scale=1.0, block_sizes=None):
-        assert q_t.shape[2] % 128 == 0 and k_t.shape[2] % 128 == 0
-        captured["q_pad_len"] = q_t.shape[2]
-        captured["segment_ids"] = segment_ids
-        scores = jnp.einsum("bhtd,bhsd->bhts", q_t, k_t) * sm_scale
-        if segment_ids is not None:
-            mask = segment_ids.q[:, None, :, None] == segment_ids.kv[:, None, None, :]
-            scores = jnp.where(mask, scores, -1e9)
-        w = jax.nn.softmax(scores, axis=-1)
-        return jnp.einsum("bhts,bhsd->bhtd", w, v_t)
-
-    fake_mod = types.ModuleType("jax.experimental.pallas.ops.tpu.flash_attention")
-    fake_mod.BlockSizes = _BlockSizes
-    fake_mod.SegmentIds = _SegmentIds
-    fake_mod.flash_attention = _fake_flash_attention
-    monkeypatch.setitem(sys.modules, "jax.experimental.pallas.ops.tpu.flash_attention", fake_mod)
-    monkeypatch.setattr(jax, "default_backend", lambda: "tpu")
-
-    out = tpu_ops._pallas_tpu_flash_attention(q, k, v, scale)
-    assert out is not None
-    assert out.shape == (1, 135, 2, 128)
-    assert captured["q_pad_len"] == 256
-    assert captured["segment_ids"] is not None
-    assert bool(jnp.all(captured["segment_ids"].q == 0))
-    assert bool(jnp.all(captured["segment_ids"].kv[:, :135] == 0))
-    assert bool(jnp.all(captured["segment_ids"].kv[:, 135:] == 1))
-
-    # Must match unpadded exact SDPA reference
-    scores_ref = jnp.einsum("bthd,bshd->bhts", q, k) * scale
-    ref = jnp.einsum("bhts,bshd->bthd", jax.nn.softmax(scores_ref, axis=-1), v)
-    assert np.allclose(np.asarray(out), np.asarray(ref), atol=1e-5)
 
 
 def test_vae_stacked_res_x_scan_parity():

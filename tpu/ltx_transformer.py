@@ -1,13 +1,9 @@
 """Pure JAX implementation of LTX-2.5 22B Distilled Video-Only DiT Transformer.
 
-Key TPU v6e (Trillium) optimizations:
-1. ``jax.lax.scan`` over all 48 identical transformer blocks: stacks weights into a single
-   ``(48, ...)`` PyTree so XLA compiles only 1 block (~15s vs ~5min unrolled).
-2. Native INT8 weight residency (~13.4 GB HBM total, fitting comfortably inside a single
-   32 GB TPU v6e chip with zero CPU offload and zero 3-pass staging).
-3. Selectable ``w8a16`` (on-the-fly BF16 matmul, 918 TFLOPS) or ``w8a8`` (native INT8xINT8
-   -> INT32 accumulation, 1836 TOPS on v6e MXU).
-4. Exact parity with ``ltx_core`` commit ``f0f2f860``:
+The 48 blocks share a single scan body. Weights stay INT8 with W8A16 or
+W8A8 projections. The release prompt can be cached for both Euler sigmas.
+
+Architecture details from ``ltx_core`` commit ``f0f2f860`` include
    - Split & Interleaved 3D RoPE with float64 frequency grid
    - Cross-attention AdaLN (9-param ``scale_shift_table`` + ``prompt_adaln_single``)
    - Per-head gated attention (``2.0 * sigmoid(to_gate_logits(x))``)
@@ -28,6 +24,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from tpu.ltx_attention import AttentionBackend, ltx_attention
 from tpu.ops import (
     QuantMode,
     gelu_tanh,
@@ -37,10 +34,15 @@ from tpu.ops import (
     quantized_linear,
     quantized_linear_prequant,
     rms_norm,
-    sdpa,
     silu,
 )
-from tpu.weights import merge_lora_into_state_numpy, raw_to_f32_np, raw_to_jax, read_safetensors_numpy
+from tpu.weights import (
+    merge_lora_into_state_numpy,
+    merge_stacked_lora,
+    raw_to_f32_np,
+    raw_to_jax,
+    read_safetensors_numpy,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +69,7 @@ class LtxTransformerConfig:
     use_prompt_adaln_single: bool = True
     ff_bias: bool = False
     use_keyframes_abs_pos_embedding: bool = True
+    attention_backend: AttentionBackend = "auto"
 
     @property
     def inner_dim(self) -> int:
@@ -226,21 +229,24 @@ def apply_rope(
     """Apply rotary embedding to ``x`` of shape ``(B, T, inner_dim)`` in FP32, casting back to ``x.dtype``."""
     b, t, d = x.shape
     orig_dtype = x.dtype
-    x_f32 = x.astype(jnp.float32)
-    cos_f32 = cos.astype(jnp.float32)
-    sin_f32 = sin.astype(jnp.float32)
+    # The target and IC-LoRA reference share coordinates. Broadcast a single
+    # frequency grid across the two halves without storing a second copy.
+    length = cos.shape[1]
+    x_f32 = x.astype(jnp.float32).reshape(b, -1, length, d)
+    cos_f32 = cos.astype(jnp.float32)[:, None]
+    sin_f32 = sin.astype(jnp.float32)[:, None]
     if rope_type == "split":
         hd = d // heads
-        xh = x_f32.reshape(b, t, heads, 2, hd // 2)
+        xh = x_f32.reshape(b, -1, length, heads, 2, hd // 2)
         x1 = xh[..., 0, :]
         x2 = xh[..., 1, :]
         o1 = x1 * cos_f32 - x2 * sin_f32
         o2 = x2 * cos_f32 + x1 * sin_f32
         return jnp.concatenate([o1, o2], axis=-1).reshape(b, t, d).astype(orig_dtype)
     # Interleaved
-    xr = x_f32.reshape(b, t, d // 2, 2)
-    x_rot = jnp.stack([-xr[..., 1], xr[..., 0]], axis=-1).reshape(b, t, d)
-    return (x_f32 * cos_f32 + x_rot * sin_f32).astype(orig_dtype)
+    xr = x_f32.reshape(b, -1, length, d // 2, 2)
+    x_rot = jnp.stack([-xr[..., 1], xr[..., 0]], axis=-1).reshape(x_f32.shape)
+    return (x_f32 * cos_f32 + x_rot * sin_f32).reshape(b, t, d).astype(orig_dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -268,6 +274,57 @@ def _qlinear(
     return linear(x, layer_p["weight"], layer_p.get("bias"))
 
 
+def _modulate_prompt(context, table, prompt_ts):
+    mod = table.astype(context.dtype)[None, None, :, :]
+    if prompt_ts is not None:
+        mod = mod + prompt_ts.astype(context.dtype)
+    return context * (1.0 + mod[:, :, 1]) + mod[:, :, 0]
+
+
+def cache_prompt_kv(params, context, sigmas, cfg: LtxTransformerConfig, quant_mode: QuantMode):
+    """Replace text-only projections with their outputs for a fixed restoration prompt.
+
+    Compute a separate K/V pair for every layer and Euler sigma. For the released
+    BF16 prompt this replaces 1.5 GiB of INT8 weights with 1.5 GiB of K/V, and
+    releases the prompt modulator. Keep the regular path for larger contexts.
+    """
+    blocks = params["blocks"]
+    attn = blocks["attn2"]
+    if ("to_kv" not in attn or "caption_proj" in params or not cfg.cross_attention_adaln
+            or "prompt_adaln_single" not in params):
+        return params
+    size = 2 * len(sigmas) * cfg.num_layers * math.prod(context.shape[:2]) * cfg.inner_dim * context.dtype.itemsize
+    if size > attn["to_kv"]["weight"].nbytes:
+        return params
+
+    @jax.jit
+    def project(ctx, prompt_adaln, tables, layers, norms):
+        def step(sigma):
+            scaled = jnp.full((ctx.shape[0],), sigma * cfg.timestep_scale_multiplier, jnp.float32)
+            mod, _ = apply_adaln_single(scaled, prompt_adaln, ctx.dtype)
+            prompt_ts = mod.reshape(ctx.shape[0], 1, 2, cfg.inner_dim)
+
+            def layer(fields):
+                table, kv, norm = fields
+                x = _modulate_prompt(ctx, table, prompt_ts)
+                k, v = jnp.split(_qlinear(x, kv, quant_mode), 2, axis=-1)
+                return rms_norm(k, norm, eps=cfg.norm_eps), v
+
+            return jax.lax.map(layer, (tables, layers, norms))
+
+        return jax.lax.map(step, jnp.asarray(sigmas, jnp.float32))
+
+    cached = jax.block_until_ready(project(
+        context, params["prompt_adaln_single"], blocks["prompt_scale_shift_table"], attn["to_kv"], attn["k_norm"]
+    ))
+    trimmed = {key: val for key, val in params.items() if key != "prompt_adaln_single"}
+    trimmed["blocks"] = {key: val for key, val in blocks.items() if key != "prompt_scale_shift_table"}
+    trimmed["blocks"]["attn2"] = {key: val for key, val in attn.items() if key not in ("to_kv", "k_norm")}
+    trimmed["prompt_kv"] = cached
+    logger.info("TPU LTX: cached prompt K/V for %d steps and %d layers", len(sigmas), cfg.num_layers)
+    return trimmed
+
+
 def _attention_block(
     x: jax.Array,
     context: jax.Array | None,
@@ -278,7 +335,8 @@ def _attention_block(
     rope_type: str,
     quant_mode: QuantMode,
     pe: tuple[jax.Array, jax.Array] | None = None,
-    attn_bias: jax.Array | None = None,
+    valid_tokens: jax.Array | None = None,
+    backend: AttentionBackend = "auto",
 ) -> jax.Array:
     ctx = x if context is None else context
     b, t, inner_dim = x.shape
@@ -299,6 +357,9 @@ def _attention_block(
     if context is None and "to_qkv" in p:
         qkv = _qlinear(x, p["to_qkv"], quant_mode, prequant=x_prequant)
         q, k, v = jnp.split(qkv, 3, axis=-1)
+    elif "cached_kv" in p:
+        q = _qlinear(x, p["to_q"], quant_mode, prequant=x_prequant)
+        k, v = p["cached_kv"]
     elif "to_kv" in p:
         q = _qlinear(x, p["to_q"], quant_mode, prequant=x_prequant)
         kv = _qlinear(ctx, p["to_kv"], quant_mode)
@@ -310,17 +371,18 @@ def _attention_block(
         v = _qlinear(ctx, p["to_v"], quant_mode, prequant=ctx_prequant)
 
     q = rms_norm(q, p["q_norm"], eps=norm_eps)
-    k = rms_norm(k, p["k_norm"], eps=norm_eps)
+    if "cached_kv" not in p:
+        k = rms_norm(k, p["k_norm"], eps=norm_eps)
 
     if pe is not None:
         q = apply_rope(q, pe[0], pe[1], rope_type, heads)
         k = apply_rope(k, pe[0], pe[1], rope_type, heads)
 
     qh = q.reshape(b, t, heads, head_dim)
-    kh = k.reshape(b, ctx.shape[1], heads, head_dim)
-    vh = v.reshape(b, ctx.shape[1], heads, head_dim)
+    kh = k.reshape(b, k.shape[1], heads, head_dim)
+    vh = v.reshape(b, v.shape[1], heads, head_dim)
 
-    out = sdpa(qh, kh, vh, bias=attn_bias)
+    out = ltx_attention(qh, kh, vh, valid_tokens=valid_tokens, backend=backend)
 
     if "to_gate_logits" in p:
         gate_logits = _qlinear(x, p["to_gate_logits"], quant_mode, prequant=x_prequant)  # (B, T, H)
@@ -346,6 +408,27 @@ def _select_mod(
     return jnp.where(is_ref, seg2, jnp.where(is_lead, seg0, seg1))
 
 
+def _feed_forward(x, bp, quant_mode: QuantMode, *, max_tokens: int = 8192):
+    """Keep the 4x expanded FFN and FP32 dot outputs local to a token tile.
+
+    A normal 512px clip (6656 tokens) uses one pair of matmuls. Full-frame
+    video is split into nearly equal MXU-aligned tiles to bound live storage.
+    """
+    def project(block):
+        h = gelu_tanh(_qlinear(block, bp["ff_in"], quant_mode))
+        return _qlinear(h, bp["ff_out"], quant_mode)
+
+    b, t, d = x.shape
+    n = b * t
+    if n <= max_tokens:
+        return project(x)
+    tiles = math.ceil(n / max_tokens)
+    step = math.ceil(n / (tiles * 256)) * 256
+    padded = jnp.pad(x.reshape(n, d), ((0, tiles * step - n), (0, 0)))
+    y = jax.lax.map(project, padded.reshape(tiles, step, d))
+    return y.reshape(-1, d)[:n].reshape(b, t, d)
+
+
 def _transformer_block_forward(
     x: jax.Array,
     bp: dict[str, Any],
@@ -357,6 +440,7 @@ def _transformer_block_forward(
     pe: tuple[jax.Array, jax.Array],
     cfg: LtxTransformerConfig,
     quant_mode: QuantMode,
+    valid_tokens: jax.Array | None,
 ) -> jax.Array:
     """Single video transformer block forward (scanned 48x via ``jax.lax.scan``)."""
     # ts_mod: either dense (B, T, num_ada, D) or compact 3-segment (B, 3, num_ada, D)
@@ -379,6 +463,8 @@ def _transformer_block_forward(
         rope_type=cfg.rope_type,
         quant_mode=quant_mode,
         pe=pe,
+        valid_tokens=valid_tokens,
+        backend=cfg.attention_backend,
     )
     x = x + msa_out * gate_msa
 
@@ -388,13 +474,10 @@ def _transformer_block_forward(
         shift_q = _select_mod(sst, 6, ts_masks)
         scale_q = _select_mod(sst, 7, ts_masks)
         gate_ca = _select_mod(sst, 8, ts_masks)
-        kv_mod = bp["prompt_scale_shift_table"].astype(x.dtype)[None, None, :, :]
-        if prompt_ts is not None:
-            kv_mod = kv_mod + prompt_ts.astype(x.dtype)
-        shift_kv = kv_mod[:, :, 0]
-        scale_kv = kv_mod[:, :, 1]
         q_in = x_normed * (1.0 + scale_q) + shift_q
-        kv_in = context * (1.0 + scale_kv) + shift_kv
+        kv_in = context
+        if "cached_kv" not in bp["attn2"]:
+            kv_in = _modulate_prompt(context, bp["prompt_scale_shift_table"], prompt_ts)
         ca_out = _attention_block(
             q_in,
             kv_in,
@@ -403,6 +486,7 @@ def _transformer_block_forward(
             norm_eps=cfg.norm_eps,
             rope_type=cfg.rope_type,
             quant_mode=quant_mode,
+            backend=cfg.attention_backend,
         )
         x = x + ca_out * gate_ca
     else:
@@ -414,12 +498,12 @@ def _transformer_block_forward(
             norm_eps=cfg.norm_eps,
             rope_type=cfg.rope_type,
             quant_mode=quant_mode,
+            backend=cfg.attention_backend,
         )
 
     # 3. Feed-forward (GELU-tanh)
     x_mlp = rms_norm(x, eps=cfg.norm_eps) * (1.0 + scale_mlp) + shift_mlp
-    h = gelu_tanh(_qlinear(x_mlp, bp["ff_in"], quant_mode))
-    x = x + _qlinear(h, bp["ff_out"], quant_mode) * gate_mlp
+    x = x + _feed_forward(x_mlp, bp, quant_mode) * gate_mlp
     return x
 
 
@@ -435,6 +519,9 @@ def ltx_video_forward(
     quant_mode: QuantMode = "w8a16",
     ts_segments: tuple[jax.Array, jax.Array, jax.Array] | None = None,
     pe: tuple[jax.Array, jax.Array] | None = None,
+    valid_tokens: jax.Array | None = None,
+    output_length: int | None = None,
+    prompt_kv: tuple[jax.Array, jax.Array] | None = None,
 ) -> jax.Array:
     """Full LTX-2.5 Video-Only Transformer forward pass returning velocity ``(B, T, out_channels)``.
 
@@ -496,12 +583,22 @@ def ltx_video_forward(
             pe=pe,
             cfg=cfg,
             quant_mode=quant_mode,
+            valid_tokens=valid_tokens,
         )
         return next_x, None
 
-    x, _ = jax.lax.scan(_scan_body, x, params["blocks"])
+    blocks = params["blocks"]
+    if prompt_kv is not None:
+        blocks = {**blocks, "attn2": {**blocks["attn2"], "cached_kv": prompt_kv}}
+    x, _ = jax.lax.scan(_scan_body, x, blocks)
 
-    # Output norm + scale/shift + projection
+    # The reference participates in all 48 blocks but needs no output projection.
+    if output_length is not None:
+        x = x[:, :output_length]
+        if ts_masks is None:
+            emb_ts = emb_ts[:, :output_length]
+        else:
+            ts_masks = (ts_masks[0][:, :output_length], ts_masks[1][:, :output_length])
     out_ss = params["scale_shift_table"].astype(dtype)[None, None, :, :] + emb_ts[:, :, None, :]
     shift_out = _select_mod(out_ss, 0, ts_masks)
     scale_out = _select_mod(out_ss, 1, ts_masks)
@@ -521,6 +618,9 @@ def x0_predict(
     quant_mode: QuantMode = "w8a16",
     ts_segments: tuple[jax.Array, jax.Array, jax.Array] | None = None,
     pe: tuple[jax.Array, jax.Array] | None = None,
+    valid_tokens: jax.Array | None = None,
+    output_length: int | None = None,
+    prompt_kv: tuple[jax.Array, jax.Array] | None = None,
 ) -> jax.Array:
     """Exact match to ``ltx_core.model.transformer.model.X0Model.forward``."""
     # denoise_mask: (B, T, 1), sigma_scalar: (B,)
@@ -537,8 +637,12 @@ def x0_predict(
         quant_mode=quant_mode,
         ts_segments=ts_segments,
         pe=pe,
+        valid_tokens=valid_tokens,
+        output_length=output_length,
+        prompt_kv=prompt_kv,
     )
-    denoised = latent_tokens.astype(jnp.float32) - velocity.astype(jnp.float32) * ts[..., None]
+    target = latent_tokens[:, :output_length].astype(jnp.float32)
+    denoised = target - velocity.astype(jnp.float32) * ts[:, :output_length, None]
     return denoised.astype(latent_tokens.dtype)
 
 
@@ -547,7 +651,61 @@ def x0_predict(
 # ---------------------------------------------------------------------------
 
 
-def _np_leaf(arr: np.ndarray, st_dtype: str, target_dtype: jnp.dtype) -> tuple[np.ndarray, str, jnp.dtype]:
+def _prepare_adapter(state, path: Path, strength: float, layers: int) -> float:
+    """Stage complete sets of INT8 projections beside the memory-mapped base.
+
+    Each scan field has one layout across all layers. Sparse or mixed adapters
+    use the general merger before packing to preserve that invariant.
+    """
+    if not path.is_file():
+        raise RuntimeError(f"the kiyo-ltx adapter is missing ({path})")
+    raw, _ = read_safetensors_numpy(path, mmap=True)
+    tensors = {k.removeprefix("diffusion_model."): v for k, v in raw.items()}
+    names = {key.removesuffix(".lora_A.weight") for key in tensors if key.endswith(".lora_A.weight")}
+    if not names:
+        raise RuntimeError("the kiyo-ltx adapter file holds no adapter pairs")
+
+    signatures = {}
+    for name in names:
+        w_key, a_key, b_key = f"{name}.weight", f"{name}.lora_A.weight", f"{name}.lora_B.weight"
+        if w_key not in state or b_key not in tensors:
+            raise RuntimeError(f"the kiyo-ltx adapter does not fit this model ({name})")
+        w, wdt = state[w_key]
+        a, adt = tensors[a_key]
+        b, bdt = tensors[b_key]
+        if a.ndim != 2 or b.ndim != 2 or a.shape[0] != b.shape[1] or (b.shape[0], a.shape[1]) != w.shape:
+            raise RuntimeError(f"incompatible kiyo-ltx adapter dimensions for {name}")
+        parts = name.split(".", 2)
+        if (len(parts) != 3 or parts[0] != "transformer_blocks" or wdt != "I8"
+                or f"{name}.weight_scale" not in state):
+            break
+        signature = (a.shape, adt, b.shape, bdt)
+        if signatures.setdefault(parts[2], signature) != signature:
+            break
+    else:
+        expected = {f"transformer_blocks.{i}.{suffix}" for suffix in signatures for i in range(layers)}
+        if names == expected:
+            for name in names:
+                for side in ("A", "B"):
+                    key = f"{name}.lora_{side}.weight"
+                    state[key] = tensors[key]
+            logger.info("TPU LTX: merging %d LoRA pairs directly into scan weights", len(names))
+            return strength
+
+    merge_lora_into_state_numpy(state, path, strength)
+    return 0.0
+
+
+@dataclass(frozen=True)
+class _FusedWeights:
+    """Delay QKV concatenation until the final upload buffer is allocated."""
+
+    pieces: tuple[np.ndarray, ...]
+    st_dtype: str
+    target_dtype: jnp.dtype
+
+
+def _np_leaf(arr: np.ndarray, st_dtype: str, target_dtype: jnp.dtype | None) -> tuple[np.ndarray, str, jnp.dtype | None]:
     return (arr, st_dtype, target_dtype)
 
 
@@ -555,18 +713,22 @@ def _extract_qlinear_host(
     state: dict[str, tuple[np.ndarray, str]],
     name: str,
     dtype: jnp.dtype,
-) -> dict[str, tuple[np.ndarray, str, jnp.dtype]]:
+) -> dict[str, Any]:
     w_arr, w_dt = state[f"{name}.weight"]
     # Transpose (O, I) -> (I, O) on host CPU so weights stay off TPU HBM until stacked.
-    w_t = np.ascontiguousarray(w_arr.T)
+    w_t = w_arr.T
     if f"{name}.weight_scale" in state:
         sc_arr, sc_dt = state[f"{name}.weight_scale"]
-        out: dict[str, tuple[np.ndarray, str, jnp.dtype]] = {
+        out: dict[str, Any] = {
             "weight": _np_leaf(w_t.astype(np.int8, copy=False), "I8", jnp.int8),
             "weight_scale": _np_leaf(raw_to_f32_np(sc_arr, sc_dt), "F32", jnp.float32),
         }
     else:
         out = {"weight": _np_leaf(w_t, w_dt, dtype)}
+    if f"{name}.lora_A.weight" in state:
+        for side in ("A", "B"):
+            arr, st = state[f"{name}.lora_{side}.weight"]
+            out[f"lora_{side}"] = _np_leaf(arr[None], st, None)
     if f"{name}.bias" in state:
         b_arr, b_dt = state[f"{name}.bias"]
         out["bias"] = _np_leaf(b_arr, b_dt, dtype)
@@ -574,39 +736,47 @@ def _extract_qlinear_host(
 
 
 def _fuse_qlinears_host(
-    layers: list[dict[str, tuple[np.ndarray, str, jnp.dtype]]],
-) -> dict[str, tuple[np.ndarray, str, jnp.dtype]] | None:
+    layers: list[dict[str, Any]],
+) -> dict[str, Any] | None:
     """Fuse multiple linear layers sharing the same input (e.g. Q/K/V or K/V) along output dim."""
-    has_scale = ["weight_scale" in l for l in layers]
-    has_bias = ["bias" in l for l in layers]
+    has_scale = ["weight_scale" in layer for layer in layers]
+    has_bias = ["bias" in layer for layer in layers]
     if len(set(has_scale)) != 1 or len(set(has_bias)) != 1:
         return None
-    w_dts = {l["weight"][1] for l in layers}
+    w_dts = {layer["weight"][1] for layer in layers}
     if len(w_dts) != 1:
         return None
     w_dt = next(iter(w_dts))
     w_tgt = layers[0]["weight"][2]
-    fused: dict[str, tuple[np.ndarray, str, jnp.dtype]] = {
-        "weight": _np_leaf(np.concatenate([l["weight"][0] for l in layers], axis=1), w_dt, w_tgt),
+    fused: dict[str, Any] = {
+        "weight": _FusedWeights(tuple(layer["weight"][0] for layer in layers), w_dt, w_tgt),
     }
+    if any("lora_A" in layer for layer in layers):
+        if not all("lora_A" in layer for layer in layers):
+            return None
+        for key in ("lora_A", "lora_B"):
+            if len({(layer[key][0].shape, layer[key][1]) for layer in layers}) != 1:
+                return None
+            pieces = [layer[key][0] for layer in layers]
+            fused[key] = _np_leaf(np.concatenate(pieces, axis=0), layers[0][key][1], None)
     if has_scale[0]:
         fused["weight_scale"] = _np_leaf(
-            np.concatenate([l["weight_scale"][0] for l in layers], axis=0),
+            np.concatenate([layer["weight_scale"][0] for layer in layers], axis=0),
             "F32",
             jnp.float32,
         )
     if has_bias[0]:
-        b_dts = {l["bias"][1] for l in layers}
+        b_dts = {layer["bias"][1] for layer in layers}
         if len(b_dts) == 1:
             b_dt = next(iter(b_dts))
             fused["bias"] = _np_leaf(
-                np.concatenate([l["bias"][0] for l in layers], axis=0),
+                np.concatenate([layer["bias"][0] for layer in layers], axis=0),
                 b_dt,
                 layers[0]["bias"][2],
             )
         else:
             fused["bias"] = _np_leaf(
-                np.concatenate([raw_to_f32_np(l["bias"][0], l["bias"][1]) for l in layers], axis=0),
+                np.concatenate([raw_to_f32_np(layer["bias"][0], layer["bias"][1]) for layer in layers], axis=0),
                 "F32",
                 layers[0]["bias"][2],
             )
@@ -661,23 +831,38 @@ def _extract_attn_host(
     return out
 
 
-def _stack_host_blocks_to_device(blocks_host: list[dict[str, Any]]) -> dict[str, Any]:
+def _stack_host_blocks_to_device(blocks_host: list[Any], strength: float = 0.0) -> Any:
     """Stack per-layer NumPy leaves on CPU one field at a time and transfer directly to TPU.
 
     Avoids the 2x HBM peak (~27 GB) caused by placing 48 individual blocks on TPU HBM and
     then running ``jnp.stack`` on-device.
     """
     sample = blocks_host[0]
+    if isinstance(sample, _FusedWeights):
+        rows = sample.pieces[0].shape[0]
+        cols = sum(w.shape[1] for w in sample.pieces)
+        stacked = np.empty((len(blocks_host), rows, cols), dtype=sample.pieces[0].dtype)
+        for i, group in enumerate(blocks_host):
+            np.concatenate(group.pieces, axis=1, out=stacked[i])
+        return raw_to_jax(stacked, sample.st_dtype, sample.target_dtype)
     if isinstance(sample, tuple) and len(sample) == 3 and isinstance(sample[0], np.ndarray):
         st_dtype, target_dtype = sample[1], sample[2]
-        stacked_np = np.stack([b[0] for b in blocks_host], axis=0)
+        # Force a contiguous destination for transposed memory-mapped views.
+        stacked_np = np.empty((len(blocks_host), *sample[0].shape), dtype=sample[0].dtype)
+        np.stack([b[0] for b in blocks_host], axis=0, out=stacked_np)
         return raw_to_jax(stacked_np, st_dtype, target_dtype)
     if isinstance(sample, dict):
         result: dict[str, Any] = {}
         for k in list(sample.keys()):
             sub_list = [blk.pop(k) for blk in blocks_host]
-            result[k] = _stack_host_blocks_to_device(sub_list)
+            result[k] = _stack_host_blocks_to_device(sub_list, strength)
             del sub_list
+        if "lora_A" in result:
+            # Bound outstanding work to one projection's scratch space.
+            result["weight"], result["weight_scale"] = jax.block_until_ready(merge_stacked_lora(
+                result["weight"], result["weight_scale"],
+                result.pop("lora_A"), result.pop("lora_B"), np.float32(strength),
+            ))
         return result
     raise TypeError(f"Unsupported block leaf type: {type(sample)}")
 
@@ -690,7 +875,7 @@ def load_ltx_transformer_params(
 ) -> tuple[LtxTransformerConfig, dict[str, Any]]:
     """Load LTX-2.5 INT8 transformer safetensors, merge optional LoRA, fuse QKV/KV, and stack 48 blocks on host."""
     logger.info("TPU LTX: reading transformer weights from %s", transformer_path)
-    state, meta = read_safetensors_numpy(Path(transformer_path), prefix=PREFIX)
+    state, meta = read_safetensors_numpy(Path(transformer_path), prefix=PREFIX, mmap=True)
     cfg = LtxTransformerConfig.from_metadata(meta)
 
     # Safeguard against incomplete metadata: cross-check key architectural flags against actual weights
@@ -717,8 +902,9 @@ def load_ltx_transformer_params(
             }
         )
 
+    strength = 0.0
     if adapter is not None and adapter[1] != 0.0:
-        merge_lora_into_state_numpy(state, adapter[0], adapter[1])
+        strength = _prepare_adapter(state, Path(adapter[0]), adapter[1], cfg.num_layers)
 
     params: dict[str, Any] = {
         "patchify_w": jnp.transpose(raw_to_jax(*state["patchify_proj.weight"], dtype), (1, 0)),
@@ -759,7 +945,7 @@ def load_ltx_transformer_params(
 
     del state
     # Stack field-by-field on host CPU and upload once to TPU HBM (halves peak HBM from ~27 GB to ~13.4 GB)
-    params["blocks"] = _stack_host_blocks_to_device(block_list_host)
+    params["blocks"] = _stack_host_blocks_to_device(block_list_host, strength)
     del block_list_host
     logger.info(
         "TPU LTX: loaded %d-layer transformer (inner_dim=%d, heads=%d, gated=%s, ca_adaln=%s, qkv_fused=True)",

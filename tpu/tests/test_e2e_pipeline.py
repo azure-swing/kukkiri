@@ -65,7 +65,7 @@ def test_e2e_transcode_track_restore_mux(tmp_path: Path, monkeypatch):
     )
 
     # Bypass weight download in unit test
-    monkeypatch.setattr("tpu.pipeline.ensure_weights", lambda wdir, model: (tmp_path, "ltx-v1.1"))
+    monkeypatch.setattr("tpu.pipeline.ensure_weights", lambda wdir, model, **kw: (tmp_path, "ltx-v1.1"))
     monkeypatch.setattr("tpu.pipeline.detect_tpu", lambda: type("Info", (), {"summary": "MockTPU", "is_tpu": False, "backend": "cpu"})())
     monkeypatch.setattr("tpu.pipeline.preferred_compute_dtype", lambda info=None: np.float32)
 
@@ -261,7 +261,7 @@ def test_e2e_full_frame_async_with_wmav2_and_section(tmp_path: Path, monkeypatch
         ],
         check=True,
     )
-    monkeypatch.setattr("tpu.pipeline.ensure_weights", lambda wdir, model: (tmp_path, "ltx-v1.1"))
+    monkeypatch.setattr("tpu.pipeline.ensure_weights", lambda wdir, model, **kw: (tmp_path, "ltx-v1.1"))
     monkeypatch.setattr("tpu.pipeline.detect_tpu", lambda: type("Info", (), {"summary": "MockTPU", "is_tpu": False, "backend": "cpu"})())
     monkeypatch.setattr("tpu.pipeline.preferred_compute_dtype", lambda info=None: np.float32)
 
@@ -275,5 +275,51 @@ def test_e2e_full_frame_async_with_wmav2_and_section(tmp_path: Path, monkeypatch
     )
     assert dst.is_file() and dst.stat().st_size > 0
     assert res.frames >= 20
+    assert res.n_clips == 1
     info = probe(dst)
     assert info["width"] == 160 and info["height"] == 120
+
+
+def test_full_frame_multiple_seams_match_fp32_reference():
+    """A 181-frame video gives two full clips and a 13-frame final clip."""
+    from kukkiri.geometry import LEAD, clip_spans, clip_weights
+    from tpu.pipeline import _full_frame_restore_tpu
+
+    rng = np.random.default_rng(33)
+    video = rng.integers(0, 256, (181, 17, 35, 3), dtype=np.uint8)
+    spans = clip_spans(0, len(video) - 1)
+    restored = [rng.integers(0, 256, (len(sp), 17, 35, 3), dtype=np.uint8) for sp in spans]
+    released, output, calls = [], [], []
+
+    class Stream:
+        def iter_batches(self):
+            for i in range(0, len(video), 32):
+                yield list(video[i : i + 32])
+
+        def release(self, i):
+            released.append(i)
+
+        def stop(self):
+            pass
+
+    class Model:
+        def restore_canvas(self, x, lead):
+            index = len(calls)
+            calls.append(index)
+            pad = ((0, 0), (0, 15), (0, 29), (0, 0))
+            np.testing.assert_array_equal(x, np.pad(video[spans[index]], pad, mode="edge"))
+            if index:
+                previous = restored[index - 1][-12:][:LEAD]
+                np.testing.assert_array_equal(lead, np.pad(previous, pad, mode="edge"))
+            else:
+                assert lead is None
+            return np.pad(restored[index], pad, mode="edge")
+
+    expected = np.zeros_like(video, dtype=np.float32)
+    for span, wt, y in zip(spans, clip_weights(spans), restored, strict=True):
+        expected[span] += y.astype(np.float32) * np.asarray([wt[i] for i in span], np.float32)[:, None, None, None]
+
+    assert _full_frame_restore_tpu(Stream(), Model(), lambda i, frame: output.append(frame)) == len(video)
+    assert released == list(range(len(video)))
+    assert len(calls) == 3
+    np.testing.assert_array_equal(output, np.clip(expected + 0.5, 0, 255).astype(np.uint8))

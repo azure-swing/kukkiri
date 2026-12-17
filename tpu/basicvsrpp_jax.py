@@ -186,6 +186,7 @@ def _propagate_branch(
     deform_p: dict[str, Any],
     backbone_p: dict[str, Any],
     is_backward: bool,
+    lengths: jax.Array | None = None,
 ) -> jax.Array:
     """Scan a single bidirectional propagation branch across all T frames.
 
@@ -214,6 +215,11 @@ def _propagate_branch(
     # Concatenate static per-step features along channels: (T, N, H, W, (1 + len(prev)) * C)
     step_feats = jnp.concatenate([sp_in, *prev_in], axis=-1) if prev_in else sp_in
     zero_feat = jnp.zeros((n, h, w, c), dtype=spatial_seq.dtype)
+    # Right padding comes *first* in a backward scan. Reset alignment at
+    # each clip's true last frame and only use second-order history once valid.
+    history = None
+    if is_backward and lengths is not None:
+        history = (jnp.arange(t_len)[:, None] + lengths[None] - t_len)[..., None, None, None]
 
     # Peel step 0 (no alignment) and step 1 (first-order alignment only) outside jax.lax.scan
     # so the main temporal scan over frames 2..T-1 runs with zero nested lax.cond branches.
@@ -227,6 +233,8 @@ def _propagate_branch(
     zero_flow = jnp.zeros_like(flow1)
     cond1 = jnp.concatenate([cond_n1_1, feat_cur1, jnp.zeros_like(cond_n1_1)], axis=-1)
     aligned1 = _deform_align_forward(jnp.concatenate([out0, zero_feat], axis=-1), cond1, flow1, zero_flow, deform_p)
+    if history is not None:
+        aligned1 = jnp.where(history[1] > 0, aligned1, 0)
     out1 = aligned1 + _resblocks_with_input_conv(jnp.concatenate([step_feats[1], aligned1], axis=-1), backbone_p)
     if t_len == 2:
         out_seq = jnp.stack([out0, out1], axis=0)
@@ -234,25 +242,31 @@ def _propagate_branch(
 
     def _step(carry, xs):
         feat_prop, feat_n2_prev, flow_prev = carry
-        feat_cur_and_prev, flow_n1 = xs
+        feat_cur_and_prev, flow_n1, depth = xs
         feat_current = feat_cur_and_prev[..., :c]
 
         cond_n1 = _flow_warp_nhwc(feat_prop, flow_n1, padding_mode="zeros")
         flow_n2 = flow_n1 + _flow_warp_nhwc(flow_prev, flow_n1, padding_mode="zeros")
+        if depth is not None:
+            flow_n2 = jnp.where(depth >= 2, flow_n2, 0)
+            feat_n2_prev = jnp.where(depth >= 2, feat_n2_prev, 0)
         cond_n2 = _flow_warp_nhwc(feat_n2_prev, flow_n2, padding_mode="zeros")
         cond = jnp.concatenate([cond_n1, feat_current, cond_n2], axis=-1)
         fp_cat = jnp.concatenate([feat_prop, feat_n2_prev], axis=-1)
         aligned = _deform_align_forward(fp_cat, cond, flow_n1, flow_n2, deform_p)
+        if depth is not None:
+            aligned = jnp.where(depth > 0, aligned, 0)
         bb_in = jnp.concatenate([feat_cur_and_prev, aligned], axis=-1)
         out_prop = aligned + _resblocks_with_input_conv(bb_in, backbone_p)
         return (out_prop, feat_prop, flow_n1), out_prop
 
-    _, out_rest = jax.lax.scan(_step, (out1, out0, flow1), (step_feats[2:], fl_in[2:]))
+    steps = (step_feats[2:], fl_in[2:], None if history is None else history[2:])
+    _, out_rest = jax.lax.scan(_step, (out1, out0, flow1), steps)
     out_seq = jnp.concatenate([out0[None], out1[None], out_rest], axis=0)
     return out_seq[::-1] if is_backward else out_seq
 
 
-def basicvsrpp_forward(lqs_nthwc: jax.Array, params: dict[str, Any]) -> jax.Array:
+def basicvsrpp_forward(lqs_nthwc: jax.Array, params: dict[str, Any], lengths=None) -> jax.Array:
     """Full BasicVSR++ (``is_low_res_input=False``) forward on ``(N, T, H, W, 3)`` RGB in ``[0, 1]``."""
     n, t, h, w, c = lqs_nthwc.shape
     flat = lqs_nthwc.reshape(n * t, h, w, c)
@@ -293,6 +307,7 @@ def basicvsrpp_forward(lqs_nthwc: jax.Array, params: dict[str, Any]) -> jax.Arra
             params["deform_align"][br],
             params["backbone"][br],
             is_backward=is_bwd,
+            lengths=lengths,
         )
         branch_outs.append(out_br)
 
@@ -412,10 +427,11 @@ def basicvsrpp_bgr_u8_forward(
     lqs_bgr_u8: jax.Array,
     params: dict[str, Any],
     compute_dtype: jnp.dtype,
+    lengths: jax.Array | None = None,
 ) -> jax.Array:
     """Fused uint8 BGR -> compute_dtype RGB [0, 1] -> BasicVSR++ -> uint8 BGR inside XLA (4x less PCIe traffic)."""
     x_rgb = (lqs_bgr_u8[..., ::-1].astype(jnp.float32) * (1.0 / 255.0)).astype(compute_dtype)
-    y_rgb = basicvsrpp_forward(x_rgb, params)
+    y_rgb = basicvsrpp_forward(x_rgb, params, lengths)
     y_u8 = jnp.clip(jnp.round(y_rgb.astype(jnp.float32) * 255.0), 0.0, 255.0).astype(jnp.uint8)
     return y_u8[..., ::-1]
 
@@ -440,7 +456,9 @@ class JaxVideoRestorer:
         self.static_batch = max(1, int(static_batch))
         self.params = load_basicvsrpp_params(wfile, dtype=self.dtype)
         self._forward_jit = jax.jit(basicvsrpp_forward)
-        self._forward_bgr_u8_jit = jax.jit(lambda x, prms: basicvsrpp_bgr_u8_forward(x, prms, self.dtype))
+        self._forward_bgr_u8_jit = jax.jit(
+            lambda x, prms, lengths: basicvsrpp_bgr_u8_forward(x, prms, self.dtype, lengths)
+        )
         self.ltx = ltx
         self.ltx_min_size = ltx_min_size
 
@@ -459,7 +477,7 @@ class JaxVideoRestorer:
         m = select_bucket(n, self.buckets) if self.buckets else n
         if m > n:
             x_bgr = np.concatenate([x_bgr, np.repeat(x_bgr[-1:], m - n, axis=0)], axis=0)
-        y_bgr = jax.block_until_ready(self._forward_bgr_u8_jit(jnp.asarray(x_bgr[None], dtype=jnp.uint8), self.params))
+        y_bgr = self._forward_bgr_u8_jit(x_bgr[None], self.params, np.array([n], np.int32))
         return np.ascontiguousarray(np.asarray(y_bgr, dtype=np.uint8)[0, :n])
 
     def restore_canvases(self, clips: list[np.ndarray]) -> list[np.ndarray]:
@@ -495,7 +513,8 @@ class JaxVideoRestorer:
                 while len(padded) < sb:
                     padded.append(padded[-1])
                 batch_bgr = jnp.asarray(np.stack(padded, axis=0), dtype=jnp.uint8)
-                y_bgr = np.asarray(jax.block_until_ready(self._forward_bgr_u8_jit(batch_bgr, self.params)), dtype=np.uint8)
+                lengths = np.array(orig_lens + [orig_lens[-1]] * (sb - len(orig_lens)), np.int32)
+                y_bgr = np.asarray(self._forward_bgr_u8_jit(batch_bgr, self.params, lengths), dtype=np.uint8)
                 for b_i, (orig_idx, n) in enumerate(zip(chunk_idxs, orig_lens)):
                     out[orig_idx] = np.ascontiguousarray(y_bgr[b_i, :n])
         return out  # type: ignore[return-value]

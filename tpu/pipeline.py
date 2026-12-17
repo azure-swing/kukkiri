@@ -16,6 +16,7 @@ Faithfully integrates the entire kukkiri processing stack around our pure JAX mo
 from __future__ import annotations
 
 import logging
+import math
 import os
 import queue
 import shutil
@@ -53,6 +54,7 @@ from kukkiri.video_io import frame_repeats, probe
 from kukkiri.weights import is_ltx
 from tpu.basicvsrpp_jax import JaxVideoRestorer
 from tpu.detector_jax import Detection, DetectorBackend, JaxMosaicDetector
+from tpu.ltx_attention import AttentionBackend
 from tpu.ltx_restorer import JaxLtxRestorer, pad_len
 
 try:
@@ -135,6 +137,7 @@ class TpuConfig:
     start_s: float | None = None
     duration_s: float | None = None
     ffmpeg: str = "ffmpeg"
+    attention_backend: AttentionBackend = "auto"
 
 
 @dataclass
@@ -514,37 +517,37 @@ def _full_frame_restore_tpu(frames: TpuFrameStore, ltx: JaxLtxRestorer, sink) ->
     """Zero-PyTorch equivalent of ``kukkiri.full_frame.restore`` with async decode prefetch."""
     held: list[np.ndarray] = []
     tail: np.ndarray | None = None
-    lead: np.ndarray | None = None
     start = 0
 
-    def _run_clip(clip_arr: np.ndarray, lead_arr: np.ndarray | None) -> np.ndarray:
-        h, w = clip_arr.shape[1:3]
-        ph, pw = (-h) % 32, (-w) % 32
-        x = np.pad(clip_arr, ((0, 0), (0, ph), (0, pw), (0, 0)), mode="edge") if (ph or pw) else clip_arr
-        ld = (
-            np.pad(lead_arr, ((0, 0), (0, ph), (0, pw), (0, 0)), mode="edge")
-            if (lead_arr is not None and (ph or pw))
-            else lead_arr
-        )
-        out = ltx.restore_canvas(x, ld)
-        return out[:, :h, :w].astype(np.float32)
+    # Apply the original complementary FP32 ramps only where adjacent clips
+    # overlap. Keep the unweighted tail as uint8 for both the seam and lead.
+    seam = list(range(SEAM))
+    fade_in = np.asarray(list(seam_weights(seam, True, False).values()), dtype=np.float32)
+    fade_out = np.asarray(list(seam_weights(seam, False, True).values()), dtype=np.float32)
 
     def emit(clip: list[np.ndarray], last: bool) -> list[np.ndarray]:
-        nonlocal tail, lead, start
-        sp = list(range(len(clip)))
-        w = seam_weights(sp, tail is not None, not last)
-        y = _run_clip(np.stack(clip, axis=0), lead)
+        nonlocal tail, start
+        h, w = clip[0].shape[:2]
+        ph, pw = (-h) % 32, (-w) % 32
+        x = np.empty((len(clip), h + ph, w + pw, 3), dtype=np.uint8)
+        np.stack(clip, out=x[:, :h, :w])
+        if pw:
+            x[:, :h, w:] = x[:, :h, w - 1 : w]
+        if ph:
+            x[:, h:] = x[:, h - 1 : h]
+        lead = tail[:LEAD] if tail is not None else None
+        if lead is not None and (ph or pw):
+            lead = np.pad(lead, ((0, 0), (0, ph), (0, pw), (0, 0)), mode="edge")
+        y = ltx.restore_canvas(x, lead)[:, :h, :w]
         n = len(clip) if last else len(clip) - SEAM
-        lead = None if last else np.clip(y[n : n + LEAD] + 0.5, 0, 255).astype(np.uint8)
-        wts = np.array([w[i] for i in sp], dtype=np.float32)[:, None, None, None]
-        y = y * wts
-        if tail is not None:
-            y[:SEAM] += tail
-        tail = None if last else y[n:].copy()
-        done = np.clip(y[:n] + 0.5, 0, 255).astype(np.uint8)
         for i in range(n):
-            sink(start + i, done[i])
+            frame = y[i]
+            if tail is not None and i < SEAM:
+                mixed = frame * fade_in[i] + tail[i] * fade_out[i]
+                frame = np.clip(mixed + 0.5, 0, 255).astype(np.uint8)
+            sink(start + i, frame)
             frames.release(start + i)
+        tail = None if last else y[n:].copy()
         start += n
         return clip[n:]
 
@@ -614,7 +617,10 @@ def restore_video(
     dtype = preferred_compute_dtype(dev_info)
     logger.info("TPU pipeline starting on %s (dtype=%s, model=%s)", dev_info.summary, dtype, config.model)
 
-    wdir, version = ensure_weights(Path(weights_dir) if weights_dir else None, config.model)
+    wdir, version = ensure_weights(
+        Path(weights_dir) if weights_dir else None, config.model,
+        ltx_only=config.full_frame, strength=config.ltx_strength,
+    )
     use_ltx = is_ltx(version)
 
     src_path = Path(src)
@@ -722,6 +728,7 @@ def _restore_once(
             version=version,
             strength=config.ltx_strength,
             quant_mode=config.quant_mode,
+            attention_backend=config.attention_backend,
             buckets=ff_buckets,
             dtype=dtype,
             vae_tile_frames=config.vae_tile_frames or 40,
@@ -742,6 +749,7 @@ def _restore_once(
                 version=version,
                 strength=config.ltx_strength,
                 quant_mode=config.quant_mode,
+                attention_backend=config.attention_backend,
                 buckets=config.ltx_buckets,
                 dtype=dtype,
                 vae_tile_frames=config.vae_tile_frames,
@@ -891,13 +899,9 @@ def _restore_once(
             touched = set(range(pstats["n_frames"]))
         else:
             source = _JobSource(max(len(frames), n_frames, 1), maxsize=256)
-            # On a single TPU chip, serialize JAX detector and JAX restorer calls so peak HBM
-            # activations (RF-DETR batch=32 + LTX-2.5) never overlap simultaneously.
-            tpu_lock = (
-                threading.Lock()
-                if getattr(det, "backend_used", None) == "jax" and getattr(dev_info, "device_count", 1) <= 1
-                else None
-            )
+            # Both models use JAX's default device even on a multi-chip VM.
+            # Avoid overlapping RF-DETR and DiT activation peaks on that device.
+            tpu_lock = threading.Lock() if getattr(det, "backend_used", None) == "jax" else None
 
             def _produce() -> None:
                 bq: queue.Queue = queue.Queue(maxsize=4)
@@ -1052,6 +1056,10 @@ def _restore_once(
         off = list(accumulate(repeats, initial=0))
         faces = [(off[min(s, len(repeats))], off[min(e, len(repeats))]) for s, e in faces]
 
+    # A full-frame job consists of one CLIP followed by CLIP-SEAM new frames per call.
+    clips = source.n_jobs if source else 0
+    if config.full_frame and n_actual:
+        clips = 1 + math.ceil(max(0, n_actual - CLIP) / (CLIP - SEAM))
     return TpuRestoreResult(
         output=str(dst_path),
         model=f"kiyo-{version}",
@@ -1060,11 +1068,11 @@ def _restore_once(
         frames=n_actual,
         frames_touched=len(touched),
         n_tracks=int(pstats["n_tracks"]),
-        n_clips=source.n_jobs if source else 0,
+        n_clips=clips,
         remaster_s=round(remaster_s, 2),
         total_s=round(total_s, 2),
-        width=frames.hw[1],
-        height=frames.hw[0],
+        width=enc_w,
+        height=enc_h,
         fps=round(fps, 3),
         output_bytes=dst_path.stat().st_size,
         realtime_ratio=round(vid_dur / max(remaster_s, 1e-3), 3),
@@ -1130,12 +1138,12 @@ def _consume_stream_tpu(
                     continue
                 if item is None or err:
                     return
-                tr, sp, wts, cc, restored = item
+                tr, sp, wts, pads, sizes, rects, restored = item
                 for k, fi in enumerate(sp):
                     w = wts.get(fi, 0.0)
                     if w <= 0:
                         continue
-                    part = (w, restored[k], cc.pads[k], cc.sizes[k], cc.rects[k])
+                    part = (w, restored[k], pads[k], sizes[k], rects[k])
                     acc.setdefault((tr.track_id, fi), []).append(part)
                 with source.lock:
                     for fi in sp:
@@ -1188,7 +1196,8 @@ def _consume_stream_tpu(
         for (_, tr, sp, wts), cc, restored in zip(group, ccs, outs):
             while not err:
                 try:
-                    q_blend.put((tr, sp, wts, cc, restored), timeout=2.0)
+                    # Do not retain the input crop video in the blend queue.
+                    q_blend.put((tr, sp, wts, cc.pads, cc.sizes, cc.rects, restored), timeout=2.0)
                     break
                 except queue.Full:
                     continue
@@ -1210,7 +1219,10 @@ def _consume_stream_tpu(
                 continue
             if job is None:
                 break
-            if len(job[2]) == CLIP:
+            # LTX restores one canvas at a time. Waiting for a BasicVSR++
+            # batch holds several full crop videos and delays the first result.
+            is_ltx = ltx is not None and _routes_to_ltx(job[1], job[2], ltx_min_size, frame_hw[0])
+            if len(job[2]) == CLIP and not is_ltx:
                 pending_full.append(job)
                 if len(pending_full) >= max(1, vsr_batch):
                     run_full()

@@ -1,0 +1,117 @@
+"""Numerical and allocation checks for the LTX streaming attention kernels."""
+
+from __future__ import annotations
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from tpu.ltx_attention import ltx_attention
+from tpu.ltx_restorer import JaxLtxRestorer
+from tpu.ltx_transformer import LtxTransformerConfig, _feed_forward, apply_rope
+
+
+@pytest.mark.parametrize("backend", ["jax", "pallas"])
+@pytest.mark.parametrize("tq,tk,valid", [(666, 666, 183), (2050, 2050, 7), (313, 1024, None), (55, 131, None)])
+def test_streaming_attention_matches_dense(backend, tq, tk, valid):
+    """Exercise both sides of a split, empty interior tiles and unaligned text tails."""
+    rng = np.random.default_rng(11)
+    q, k, v = [jnp.asarray(rng.standard_normal((1, n, 2, 128)), jnp.bfloat16) for n in (tq, tk, tk)]
+    rows = np.arange(tq) if valid is None else np.flatnonzero(np.arange(tq) % (tk // 2) < valid)
+    cols = np.arange(tk) if valid is None else rows
+    if valid is not None:
+        pad = np.arange(tk) % (tk // 2) >= valid
+        # Invalid keys would dominate softmax if either half were unmasked.
+        k = k.at[:, pad].set(500)
+        v = v.at[:, pad].set(500)
+    q32, k32, v32 = [x.astype(jnp.float32) for x in (q[:, rows], k[:, cols], v[:, cols])]
+    scores = jnp.einsum("bthd,bshd->bhts", q32, k32) / np.sqrt(128.0)
+    ref = jnp.einsum("bhts,bshd->bthd", jax.nn.softmax(scores, -1), v32)
+
+    @jax.jit
+    def run(q, k, v, count):
+        return ltx_attention(q, k, v, valid_tokens=count, backend=backend, interpret=backend == "pallas")
+
+    out = run(q, k, v, valid)
+    assert out.shape == q.shape and out.dtype == q.dtype
+    assert bool(jnp.all(jnp.isfinite(out)))
+    np.testing.assert_allclose(out[:, rows].astype(jnp.float32), ref, atol=0.008, rtol=0.01)
+    if valid is not None:
+        # All queries may attend to the other half, even across a wholly skipped KV tile.
+        np.testing.assert_array_equal(run(q, k, v, 0), 0)
+
+
+@pytest.mark.parametrize("backend", ["jax", "pallas"])
+def test_online_rescaling_large_logits(backend):
+    q = jnp.ones((1, 9, 1, 128), jnp.float32)
+    k = jnp.full((1, 1024, 1, 128), -100.0).at[:, 512:].set(100.0)
+    v = jnp.full_like(k, 10.0).at[:, 512:].set(-3.0)
+    y = ltx_attention(q, k, v, backend=backend, interpret=backend == "pallas")
+    np.testing.assert_allclose(y, -3.0, atol=1e-5)
+
+
+@pytest.mark.parametrize("length", [6656, 53040])
+def test_release_attention_lowering_has_no_dense_scores(length):
+    """Check storage shapes for 97-frame 512px and padded 1080p inputs without allocating them."""
+    q = jax.ShapeDtypeStruct((1, length, 32, 128), jnp.bfloat16)
+    count = jax.ShapeDtypeStruct((), jnp.int32)
+    run = jax.jit(lambda q, k, v, n: ltx_attention(q, k, v, valid_tokens=n, backend="jax"))
+    hlo = run.lower(q, q, q, count).as_text()
+    assert f"{length}x{length}x" not in hlo
+    assert "256x512xf32" in hlo
+
+
+@pytest.mark.parametrize("rope_type", ["split", "interleaved"])
+def test_broadcast_rope_matches_explicit_mirroring(rope_type):
+    rng = np.random.default_rng(49)
+    x = jnp.asarray(rng.standard_normal((2, 34, 64)), jnp.float32)
+    shape = (2, 17, 4, 8) if rope_type == "split" else (2, 17, 64)
+    pe = [jnp.asarray(rng.standard_normal(shape), jnp.float32) for _ in range(2)]
+    mirrored = [jnp.concatenate([p, p], axis=1) for p in pe]
+    np.testing.assert_array_equal(apply_rope(x, *pe, rope_type, 4), apply_rope(x, *mirrored, rope_type, 4))
+
+
+@pytest.mark.parametrize("mode", ["w8a16", "w8a8"])
+def test_chunked_ffn_matches_full_projection(mode):
+    rng = np.random.default_rng(50)
+    x = jnp.asarray(rng.standard_normal((2, 547, 16)), jnp.float32)
+
+    def weight(ci, co):
+        return {
+            "weight": jnp.asarray(rng.integers(-80, 80, (ci, co), dtype=np.int8)),
+            "weight_scale": jnp.full((co,), 0.01, jnp.float32),
+        }
+
+    bp = {"ff_in": weight(16, 64), "ff_out": weight(64, 16)}
+    full = _feed_forward(x, bp, mode)
+    chunked = _feed_forward(x, bp, mode, max_tokens=512)
+    np.testing.assert_allclose(chunked, full, atol=1e-5, rtol=1e-5)
+
+
+def test_only_auto_retries_pallas_lowering_errors(monkeypatch):
+    model = object.__new__(JaxLtxRestorer)
+    model.cfg = LtxTransformerConfig(attention_backend="pallas")
+    model._rng_key = model.context = model.tr_params = None
+
+    def failed(*args, **kwargs):
+        raise ValueError("Cannot lower pallas_call on platform tpu")
+
+    model._denoise_jit = failed
+    model._auto_attention = False
+    with pytest.raises(ValueError, match="pallas_call"):
+        model._denoise(None, None, None, 1)
+
+    def switch(backend):
+        model._denoise_jit = lambda *args, **kwargs: (backend, kwargs["valid_tokens"])
+
+    model._auto_attention = True
+    monkeypatch.setattr(model, "_set_attention_backend", switch)
+    assert model._denoise(None, None, None, 1) == ("jax", 1)
+
+    def unrelated(*args, **kwargs):
+        raise RuntimeError("bad weights")
+
+    model._denoise_jit = unrelated
+    with pytest.raises(RuntimeError, match="bad weights"):
+        model._denoise(None, None, None, 1)
