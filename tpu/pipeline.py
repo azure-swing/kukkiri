@@ -81,6 +81,7 @@ from tpu.video_io import (
     LiveMuxer,
     TpuFrameStore,
     TpuVideoWriter,
+    ensure_muxable_audio,
     fit_codec,
     fragment_idr_period,
     output_size,
@@ -510,7 +511,7 @@ def _routes_to_ltx(tr: Track, sp: list[int], min_size: float, frame_h: int) -> b
 
 
 def _full_frame_restore_tpu(frames: TpuFrameStore, ltx: JaxLtxRestorer, sink) -> int:
-    """Zero-PyTorch equivalent of ``kukkiri.full_frame.restore``."""
+    """Zero-PyTorch equivalent of ``kukkiri.full_frame.restore`` with async decode prefetch."""
     held: list[np.ndarray] = []
     tail: np.ndarray | None = None
     lead: np.ndarray | None = None
@@ -547,13 +548,44 @@ def _full_frame_restore_tpu(frames: TpuFrameStore, ltx: JaxLtxRestorer, sink) ->
         start += n
         return clip[n:]
 
-    for batch in frames.iter_batches():
-        held += batch
-        while len(held) > CLIP:
-            rest = held[CLIP:]
-            held = emit(held[:CLIP], False) + rest
-    if held:
-        emit(held, True)
+    # Overlap CPU software FFmpeg decoding with TPU LTX denoising (and async TpuVideoWriter encoding)
+    bq: queue.Queue[list[np.ndarray] | None] = queue.Queue(maxsize=4)
+    feed_err: list[BaseException] = []
+
+    def _feed() -> None:
+        try:
+            for batch in frames.iter_batches():
+                bq.put(batch)
+        except BaseException as e:
+            feed_err.append(e)
+        finally:
+            bq.put(None)
+
+    feeder = threading.Thread(target=_feed, daemon=True)
+    feeder.start()
+    try:
+        while True:
+            batch = bq.get()
+            if batch is None:
+                break
+            held += batch
+            while len(held) > CLIP:
+                rest = held[CLIP:]
+                held = emit(held[:CLIP], False) + rest
+        if feed_err:
+            raise feed_err[0]
+        if held:
+            emit(held, True)
+    except BaseException:
+        frames.stop()
+        while feeder.is_alive():
+            try:
+                bq.get(timeout=0.5)
+            except queue.Empty:
+                pass
+        raise
+    finally:
+        feeder.join()
     return start
 
 
@@ -765,15 +797,19 @@ def _restore_once(
         cap = int(config.bitrate_mbps * 1e6)
 
     dst_path.parent.mkdir(parents=True, exist_ok=True)
+    # Transcode non-MP4 audio (e.g. WMA/Vorbis/DTS/FLAC) audio-only so LiveMuxer never fails
+    audio_src = ensure_muxable_audio(active_src, work, ffmpeg=config.ffmpeg)
+    enc_w = frames.hw[1] + (frames.hw[1] % 2)
+    enc_h = frames.hw[0] + (frames.hw[0] % 2)
     mux = LiveMuxer(
-        active_src,
+        audio_src,
         dst_path,
         fps,
         n_out / max(fps, 1e-3),
         live_dir=live_dir,
         ffmpeg=config.ffmpeg,
         sar=info.get("sar"),
-        size=(frames.hw[1], frames.hw[0]),
+        size=(enc_w, enc_h),
         rotation=info.get("rotation", 0),
         codec=codec,
         subtitles=subs,

@@ -1,14 +1,18 @@
 """Zero-PyTorch FFmpeg video decoding, encoding, transcoding, and muxing for TPU VMs.
 
 Reuses kukkiri's pure-Python/FFmpeg/PyAV utilities (``kukkiri.video_io`` and ``kukkiri.mux``)
-to preserve every transcoding feature on Google Cloud TPU / Colab:
+while eliminating all PyTorch/NVDEC/NVENC assumptions for CPU-only FFmpeg on Google Cloud TPU
+and Colab TPU VMs (44-96 vCPUs):
 - Full container/codec compatibility (MP4, MKV, MOV, AVI, WMV, TS, WebM, FLV, ...)
-- Automatic SAR, rotation metadata, VFR (variable frame rate) frame-repeat sync
+- Automatic audio-only AAC transcoding for non-MP4 audio (WMA/Vorbis/DTS/FLAC) with zero video re-encode
+- Automatic SAR, rotation metadata, odd-dimension padding, VFR frame-repeat sync
 - Embedded audio stream copy + embedded subtitle preservation (MP4 text / MKV full)
 - Live HLS preview streaming (``--live``) while restoring
-- Fast keyframe section cutting (``--start`` / ``--duration``)
-- Automatic damaged-stream repair via FFmpeg remux/re-encode
-- Multi-core CPU encoding (``libx264`` / ``libx265``) tuned for 44+ vCPU TPU VMs
+- Zero-PyTorch keyframe section cutting (``--start`` / ``--duration``)
+- Automatic damaged-stream repair via multi-core software FFmpeg
+- High-throughput CPU decode/encode (FFmpeg-side scaling & stride decimation, zero-copy
+  per-frame pipe reads, enlarged Linux pipes via ``F_SETPIPE_SZ``, bounded async encoder queue,
+  and explicit ``libx264``/``libx265`` thread pool control)
 """
 
 from __future__ import annotations
@@ -16,30 +20,37 @@ from __future__ import annotations
 import json
 import logging
 import os
+import queue
+import shutil
 import subprocess
 import tempfile
 import threading
 from pathlib import Path
 
-import cv2
 import numpy as np
 
 from kukkiri.errors import FFmpegError, SourceTruncated
 from kukkiri.mux import LiveMuxer, fragment_idr_period
 from kukkiri.tools import tool
 from kukkiri.video_io import (
+    ACCURATE,
     ENCODE_MAX_SIDE,
+    EVEN,
     FROM_BGR,
+    MP4_AUDIO,
     STANDARD_FPS,
     TO_BGR,
+    _all_frames_read,
     _cadence_fps,
     _dense_fps,
-    cut_section,
+    _ffmpeg_version,
+    _keyframe_before,
     frame_rate_mode,
     frame_repeats,
     plausible_fps,
     probe,
     subtitle_codecs,
+    subtitle_options,
 )
 
 logger = logging.getLogger(__name__)
@@ -47,6 +58,107 @@ logger = logging.getLogger(__name__)
 VBR_PEAK = 1.5
 TAIL_S = 3.0
 REORDERED = 2
+_F_SETPIPE_SZ = 1031
+
+
+def _cpu_threads(cap: int = 16) -> int:
+    return min(cap, max(2, os.cpu_count() or 4))
+
+
+def _filter_threads(cap: int = 8) -> int:
+    return min(cap, max(2, (os.cpu_count() or 4) // 2))
+
+
+def _enlarge_pipe(stream, sizes: tuple[int, ...] = (4 << 20, 2 << 20, 1 << 20)) -> None:
+    """Increase Linux pipe capacity from 64 KiB up to 1-4 MiB to cut rawvideo context switches."""
+    if stream is None:
+        return
+    try:
+        import fcntl
+
+        fd = stream.fileno()
+    except (ImportError, OSError, AttributeError, ValueError):
+        return
+    for sz in sizes:
+        try:
+            fcntl.fcntl(fd, _F_SETPIPE_SZ, sz)
+            return
+        except OSError:
+            continue
+
+
+def _audio_codecs(video: Path) -> list[str]:
+    try:
+        proc = subprocess.run(
+            [
+                tool("ffprobe"), "-v", "error", "-select_streams", "a",
+                "-show_entries", "stream=codec_name", "-of", "csv=p=0", str(video),
+            ],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except OSError:
+        return []
+    if proc.returncode != 0:
+        return []
+    return [line.strip().lower() for line in proc.stdout.splitlines() if line.strip()]
+
+
+def probe_ffmpeg_capabilities(ffmpeg: str = "ffmpeg") -> dict:
+    """Inspect FFmpeg, ffprobe, PyAV, and software H.264/HEVC encoder availability on a TPU VM."""
+    ffmpeg_path = shutil.which(ffmpeg) or ffmpeg
+    try:
+        ffprobe_path = tool("ffprobe")
+    except Exception:
+        ffprobe_path = shutil.which("ffprobe")
+
+    ver = _ffmpeg_version(ffmpeg)
+    ver_str = f"{ver[0]}.{ver[1]}" if ver != (0, 0) else "unknown"
+    if ver_str == "unknown":
+        try:
+            first_line = subprocess.run(
+                [ffmpeg, "-version"],
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+            ).stdout.splitlines()[0]
+            parts = first_line.split()
+            if len(parts) >= 3 and parts[0].lower() == "ffmpeg" and parts[1].lower() == "version":
+                ver_str = parts[2]
+        except (OSError, subprocess.TimeoutExpired, IndexError):
+            pass
+    has_x264 = False
+    has_x265 = False
+    try:
+        enc_out = subprocess.run(
+            [ffmpeg, "-hide_banner", "-encoders"],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        ).stdout
+        has_x264 = "libx264" in enc_out
+        has_x265 = "libx265" in enc_out
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+    pyav_ver: str | None = None
+    try:
+        import av
+
+        pyav_ver = getattr(av, "__version__", "installed")
+    except Exception:
+        pyav_ver = None
+
+    return {
+        "ffmpeg": ffmpeg_path,
+        "ffprobe": ffprobe_path,
+        "ffmpeg_version": ver_str,
+        "encoders": {"libx264": has_x264, "libx265": has_x265},
+        "pyav": pyav_ver,
+    }
 
 
 def output_size(height: int, width: int, max_pixels: int | None) -> tuple[int, int] | None:
@@ -58,7 +170,14 @@ def output_size(height: int, width: int, max_pixels: int | None) -> tuple[int, i
     return int(height * f / 2) * 2, int(width * f / 2) * 2
 
 
-def stream_rate(info: dict, *, ltx: bool = True, max_fps: float | None = None, name: str = "", video: Path | None = None) -> tuple[float, int]:
+def stream_rate(
+    info: dict,
+    *,
+    ltx: bool = True,
+    max_fps: float | None = None,
+    name: str = "",
+    video: Path | None = None,
+) -> tuple[float, int]:
     """Determine effective output FPS and frame stride (matches ``kukkiri.remaster.stream_rate``)."""
     fps = float(info.get("fps") or 30.0)
     n_frames = int(info.get("nb_frames") or 0)
@@ -111,21 +230,132 @@ def subtitle_source(src: Path, dst: Path, section: bool = False) -> Path | None:
     return None
 
 
-def repair_source_sw(video: Path, out_dir: Path, ffmpeg: str = "ffmpeg") -> Path:
-    """Re-encode a damaged/truncated source into a clean MP4 using software FFmpeg."""
-    out = Path(out_dir) / "repaired.mp4"
+def ensure_muxable_audio(src: Path, work_dir: Path, ffmpeg: str = "ffmpeg") -> Path:
+    """Ensure ``LiveMuxer`` receives MP4-compatible audio without re-encoding video.
+
+    TPU VMs skip GPU's ``gpu_readable_source`` (no NVDEC), so sources like ``.wmv/.mkv/.avi/.webm``
+    with WMA/Vorbis/DTS/FLAC/Opus audio would crash ``LiveMuxer``'s fragmented MP4 muxer.
+    When incompatible audio is detected, this transcodes audio-only into a lightweight ``.m4a``
+    file (<1 s) so the video stream stays completely untouched.
+    """
+    codecs = _audio_codecs(src)
+    if not codecs or all(c in MP4_AUDIO for c in codecs):
+        return src
+    out = Path(work_dir) / "audio_aac.m4a"
     cmd = [
-        ffmpeg, "-y", "-loglevel", "error",
+        ffmpeg, "-y", "-nostdin", "-loglevel", "error",
+        "-i", str(src),
+        "-vn", "-map", "0:a",
+        "-c:a", "aac", "-b:a", "192k",
+        "-movflags", "+faststart",
+        str(out),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
+    if proc.returncode != 0 or not out.is_file() or out.stat().st_size == 0:
+        raise FFmpegError(f"failed to transcode audio ({codecs}) for {src.name}: {proc.stderr[-1000:]}")
+    logger.info("TPU audio: transcoded %s audio (%s) -> AAC for MP4 muxing (zero video re-encode)", src.name, ",".join(codecs))
+    return out
+
+
+def repair_source_sw(video: Path, out_dir: Path, ffmpeg: str = "ffmpeg") -> Path:
+    """Re-encode a damaged/truncated source into a clean MP4 using multi-core software FFmpeg."""
+    out = Path(out_dir) / "repaired.mp4"
+    try:
+        info = probe(video)
+        w, h = int(info.get("width") or 0), int(info.get("height") or 0)
+    except Exception:
+        w, h = 0, 0
+    big = max(w, h) > ENCODE_MAX_SIDE
+    threads = _cpu_threads()
+    if big:
+        vcodec = [
+            "-c:v", "libx265", "-preset", "veryfast", "-crf", "17",
+            "-x265-params", f"pools={threads}:log-level=error", "-tag:v", "hvc1",
+        ]
+    else:
+        vcodec = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-threads", str(threads)]
+
+    audio_codecs = _audio_codecs(video)
+    audio_args = ["-c:a", "copy"] if (not audio_codecs or all(c in MP4_AUDIO for c in audio_codecs)) else ["-c:a", "aac", "-b:a", "192k"]
+    vf_args = ["-vf", EVEN.rstrip(",")] if (w % 2 or h % 2) else []
+
+    cmd = [
+        ffmpeg, "-y", "-nostdin", "-loglevel", "error",
+        "-threads", str(threads),
         "-err_detect", "ignore_err", "-i", str(video),
         "-map", "0:v:0", "-map", "0:a?",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "16",
-        "-c:a", "copy", "-movflags", "+faststart",
+        *vf_args,
+        *vcodec,
+        "-pix_fmt", "yuv420p",
+        *frame_rate_mode(ffmpeg, "cfr"),
+        *audio_args,
+        "-movflags", "+faststart",
         str(out),
     ]
     proc = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
     if proc.returncode != 0 or not out.is_file():
         raise FFmpegError(f"failed to repair {video.name}: {proc.stderr[-1000:]}")
     return out
+
+
+def cut_section_sw(
+    video: Path,
+    out: Path,
+    start: float,
+    duration: float | None,
+    ffmpeg: str = "ffmpeg",
+) -> tuple[Path, float]:
+    """Zero-PyTorch section cutter (stream-copy fast path + multi-core software fallback).
+
+    Unlike ``kukkiri.video_io.cut_section``, never imports ``kukkiri.video_io_gpu`` (which
+    requires ``torch``) and does not reject AV1/VP9/10-bit/MKV stream copies that software
+    FFmpeg decodes natively on TPU VMs.
+    """
+    info = probe(video)
+    key = _keyframe_before(video, start)
+    if key is not None:
+        length = duration + start - key if duration else max(float(info.get("duration") or 0.0) - key, 0.0)
+        cmd = [
+            ffmpeg, "-y", "-nostdin", "-loglevel", "error",
+            "-ss", f"{key:.6f}", "-i", str(video),
+            *(["-t", f"{length:.3f}"] if duration else []),
+            "-map", "0:v:0", "-map", "0:a?",
+            "-c", "copy", str(out),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
+        if proc.returncode == 0 and out.is_file() and out.stat().st_size > 0 and _all_frames_read(out):
+            return out, key
+
+    w, h = int(info.get("width") or 0), int(info.get("height") or 0)
+    big = max(w, h) > ENCODE_MAX_SIDE
+    threads = _cpu_threads()
+    if big:
+        vcodec = [
+            "-c:v", "libx265", "-preset", "veryfast", "-crf", "17",
+            "-x265-params", f"pools={threads}:log-level=error", "-tag:v", "hvc1",
+        ]
+    else:
+        vcodec = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "14", "-threads", str(threads)]
+
+    vf_args = ["-vf", EVEN.rstrip(",")] if (w % 2 or h % 2) else []
+    mp4_flags = ["-movflags", "+faststart"] if out.suffix.lower() in (".mp4", ".mov") else []
+    cmd = [
+        ffmpeg, "-y", "-nostdin", "-loglevel", "error",
+        "-threads", str(threads),
+        "-ss", f"{start:.3f}", "-i", str(video),
+        *(["-t", f"{duration:.3f}"] if duration else []),
+        "-map", "0:v:0", "-map", "0:a?",
+        *vf_args,
+        *vcodec,
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k",
+        *mp4_flags,
+        str(out),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
+    if proc.returncode != 0 or not out.is_file():
+        raise FFmpegError(f"failed to cut section from {video.name}: {proc.stderr[-1500:]}")
+    return out, start
 
 
 def prepare_section(
@@ -140,7 +370,7 @@ def prepare_section(
     if start is None and duration is None:
         return src, False
     cut_out = Path(work_dir) / f"section{src.suffix or '.mp4'}"
-    cut_section(src, cut_out, start or 0.0, duration, ffmpeg=ffmpeg)
+    cut_section_sw(src, cut_out, start or 0.0, duration, ffmpeg=ffmpeg)
     return cut_out, True
 
 
@@ -164,11 +394,28 @@ def _lost_at_end(video: Path, lost: int, fps: float) -> bool:
     return len(times) + lost == n and len(missing) == lost and min(missing) >= n - lost - REORDERED
 
 
-class TpuFrameStore:
-    """Streaming FFmpeg frame reader storing BGR uint8 NumPy arrays with bounded RAM backpressure.
+def _read_exact_into(stream, buf: np.ndarray) -> int:
+    """Read raw bytes directly into ``buf``, returning exact bytes read."""
+    mv = memoryview(buf).cast("B")
+    off, total = 0, mv.nbytes
+    while off < total:
+        k = stream.readinto(mv[off:])
+        if not k:
+            break
+        off += k
+    return off
 
-    Zero PyTorch dependency; mirrors ``kukkiri.video_io_sw.FfmpegFrameStore`` and supports
-    random indexed reads inside the active sliding window + ``release(fi)`` memory reclamation.
+
+class TpuFrameStore:
+    """Streaming CPU-FFmpeg frame reader storing BGR uint8 NumPy arrays with bounded RAM backpressure.
+
+    Optimized for TPU VMs (no NVDEC):
+    - Multi-threaded FFmpeg decode (``-threads``) & ``swscale`` (``-filter_threads``)
+    - Enlarged Linux pipe buffer (``F_SETPIPE_SZ`` up to 4 MiB)
+    - FFmpeg-side downscaling (``scale_to``) and stride decimation (``select``) so dropped/oversized
+      pixels never cross the OS pipe or trigger single-threaded Python ``cv2.resize``
+    - Zero-copy per-frame ``readinto`` allocation so ``release(idx)`` reclaims RAM immediately
+    - Deadlock-free abort handling (never calls ``p.wait()`` before ``p.kill()`` when stopped)
     """
 
     def __init__(
@@ -201,6 +448,8 @@ class TpuFrameStore:
         self.scale_to = None if scale_to is None or tuple(scale_to) == self.hw else tuple(scale_to)
         if self.scale_to is not None:
             self.hw = self.scale_to
+        # Push stride decimation into FFmpeg when reading the full stream from frame 0
+        self._ffmpeg_select = self.stride > 1 and self._first == 0 and self._end is None
         frame_bytes = max(1, self.hw[0] * self.hw[1] * 3)
         self.max_window = max(min_window, int(budget_bytes // frame_bytes)) if budget_bytes > 0 else max(min_window, 1 << 20)
         self._buf: dict[int, np.ndarray] = {}
@@ -234,74 +483,113 @@ class TpuFrameStore:
             self._stopped = True
             self._cv.notify_all()
 
-    def _raw_batches(self):
-        h, w = self._src_hw
+    def _build_decode_vf(self) -> str:
+        parts: list[str] = []
+        if self._ffmpeg_select:
+            parts.append(f"select=not(mod(n\\,{self.stride}))")
+        if self.scale_to is not None:
+            th, tw = self.scale_to
+            # Scale + YUV->BGR inside multi-threaded swscale (4x less pipe traffic on 4K->1080p)
+            parts.append(
+                f"scale={tw}:{th}:in_color_matrix=bt601:out_range=pc:"
+                f"flags=area+accurate_rnd+full_chroma_int+full_chroma_inp,format=bgr24"
+            )
+        else:
+            parts.append(TO_BGR)
+        return ",".join(parts)
+
+    def _raw_kept_batches(self):
+        out_h, out_w = self.hw
+        frame_bytes = out_h * out_w * 3
+        dec_threads = str(_cpu_threads())
+        flt_threads = str(_filter_threads())
         cmd = [
-            self.ffmpeg, "-loglevel", "error", "-noautorotate",
+            self.ffmpeg, "-nostdin", "-loglevel", "error",
+            "-threads", dec_threads,
+            "-noautorotate",
             "-i", str(self.video), "-map", "0:v:0",
             *frame_rate_mode(self.ffmpeg, "passthrough"),
-            "-vf", TO_BGR, "-f", "rawvideo", "-",
+            "-filter_threads", flt_threads,
+            "-vf", self._build_decode_vf(),
+            "-f", "rawvideo", "-",
         ]
         err = tempfile.TemporaryFile()
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err, bufsize=0)
+        assert p.stdout is not None
+        _enlarge_pipe(p.stdout)
+
         got = 0
+        src_idx = 0
+        discard_buf: np.ndarray | None = None
         try:
-            while not self._stopped:
-                buf = np.empty((self.batch, h, w, 3), np.uint8)
-                mv, off = memoryview(buf).cast("B"), 0
-                while off < buf.nbytes:
-                    k = p.stdout.readinto(mv[off:])
-                    if not k:
+            eof = False
+            while not self._stopped and not eof:
+                kept: list[np.ndarray] = []
+                while len(kept) < self.batch and not self._stopped:
+                    if not self._ffmpeg_select and self._end is not None and src_idx >= self._end:
+                        eof = True
                         break
-                    off += k
-                n = off // (h * w * 3)
-                got += n
-                if n:
-                    yield buf[:n]
-                if n < self.batch:
-                    break
-            rc = p.wait()
-            err.seek(0)
-            why = err.read().decode(errors="replace")[-2000:]
-            if not self._stopped:
+                    want = self._ffmpeg_select or (
+                        src_idx >= self._first
+                        and (src_idx % self.stride == 0)
+                        and (self._end is None or src_idx < self._end)
+                    )
+                    if want:
+                        frame = np.empty((out_h, out_w, 3), dtype=np.uint8)
+                        nread = _read_exact_into(p.stdout, frame)
+                        if nread < frame_bytes:
+                            eof = True
+                            break
+                        kept.append(frame)
+                    else:
+                        if discard_buf is None:
+                            discard_buf = np.empty((out_h, out_w, 3), dtype=np.uint8)
+                        nread = _read_exact_into(p.stdout, discard_buf)
+                        if nread < frame_bytes:
+                            eof = True
+                            break
+                    got += 1
+                    src_idx += 1
+                if kept:
+                    yield kept
+
+            # Only wait for clean exit when NOT aborted; on abort, kill first in `finally` to avoid pipe deadlock.
+            if not self._stopped and (self._end is None or self._ffmpeg_select):
+                rc = p.wait()
+                err.seek(0)
+                why = err.read().decode(errors="replace")[-2000:]
                 if not got:
                     raise FFmpegError(f"no frames could be read from {self.video.name} ({rc}): {why}")
-                lost = self._expected - got
-                if (rc or why) and lost > 0 and not (lost <= 2 and _lost_at_end(self.video, lost, self._src_fps)):
-                    raise SourceTruncated(got, self._expected, self._src_fps)
+                if self._expected > 0:
+                    if self._ffmpeg_select:
+                        expected_got = len(range(0, self._expected, self.stride))
+                        lost_src = (expected_got - got) * self.stride
+                    else:
+                        lost_src = self._expected - got
+                    if (rc or why) and lost_src > 0 and not (
+                        lost_src <= 2 and _lost_at_end(self.video, lost_src, self._src_fps)
+                    ):
+                        got_src = got * self.stride if self._ffmpeg_select else got
+                        raise SourceTruncated(got_src, self._expected, self._src_fps)
         finally:
             if p.poll() is None:
                 p.kill()
             if p.stdout is not None:
-                p.stdout.close()
+                try:
+                    p.stdout.close()
+                except OSError:
+                    pass
             p.wait()
             err.close()
 
     def iter_batches(self):
-        src_idx = 0
         try:
-            for batch in self._raw_batches():
-                keep = [
-                    k for k in range(len(batch))
-                    if (src_idx + k) % self.stride == 0
-                    and (src_idx + k) >= self._first
-                    and (self._end is None or (src_idx + k) < self._end)
-                ]
-                src_idx += len(batch)
-                if not keep:
-                    if self._end is not None and src_idx >= self._end:
-                        break
-                    continue
+            for out in self._raw_kept_batches():
                 with self._cv:
                     while self._head - self._low > self.max_window and not self._stopped:
                         self._cv.wait(timeout=0.5)
                 if self._stopped:
                     return
-                if self.scale_to is not None:
-                    th, tw = self.scale_to
-                    out = [cv2.resize(batch[k], (tw, th), interpolation=cv2.INTER_AREA) for k in keep]
-                else:
-                    out = [batch[k].copy() for k in keep]
                 with self._cv:
                     for arr in out:
                         self._buf[self._head] = arr
@@ -318,8 +606,15 @@ class TpuFrameStore:
 
 def encoder_args(codec: str, qp: int, max_bitrate: int | None, preset: str = "veryfast") -> list[str]:
     hevc = codec == "hevc"
-    threads = str(min(16, max(2, os.cpu_count() or 4)))
-    lib = ["-c:v", "libx265" if hevc else "libx264", "-preset", preset, "-threads", threads]
+    threads = _cpu_threads()
+    if hevc:
+        # libx265 ignores FFmpeg's -threads and over-subscribes 44-96 vCPU TPU VMs unless pools=N is set
+        lib = [
+            "-c:v", "libx265", "-preset", preset,
+            "-x265-params", f"pools={threads}:log-level=error",
+        ]
+    else:
+        lib = ["-c:v", "libx264", "-preset", preset, "-threads", str(threads)]
     if max_bitrate:
         peak = str(int(max_bitrate * VBR_PEAK))
         return [*lib, "-b:v", str(int(max_bitrate)), "-maxrate", peak, "-bufsize", peak]
@@ -327,7 +622,14 @@ def encoder_args(codec: str, qp: int, max_bitrate: int | None, preset: str = "ve
 
 
 class TpuVideoWriter:
-    """Zero-PyTorch FFmpeg encoder piping elementary H.264/HEVC stream into ``kukkiri.mux.LiveMuxer``."""
+    """Zero-PyTorch async CPU-FFmpeg encoder piping H.264/HEVC elementary stream into ``LiveMuxer``.
+
+    Features for TPU VMs (no NVENC):
+    - Automatic odd-dimension even padding (``EVEN + FROM_BGR``) so libx264/libx265 never crashes
+    - Explicit ``libx264``/``libx265`` thread pool & ``-filter_threads`` control + enlarged pipe buffer
+    - Bounded background writer thread (default 32 frames) so CPU software encoder spikes never stall TPU
+    - Deadlock-free error reporting and abort cleanup
+    """
 
     def __init__(
         self,
@@ -342,64 +644,178 @@ class TpuVideoWriter:
         ffmpeg: str = "ffmpeg",
         codec: str = "h264",
         preset: str = "veryfast",
+        queue_size: int = 32,
     ) -> None:
         enc = encoder_args(codec, qp, max_bitrate, preset=preset)
+        vf = (EVEN + FROM_BGR) if (width % 2 or height % 2) else FROM_BGR
         cmd = [
-            ffmpeg, "-loglevel", "error",
+            ffmpeg, "-nostdin", "-loglevel", "error",
             "-f", "rawvideo", "-pix_fmt", "bgr24",
             "-s", f"{width}x{height}", "-r", f"{fps:.6f}",
-            "-i", "-", "-vf", FROM_BGR, *enc,
+            "-i", "-",
+            "-filter_threads", str(_filter_threads()),
+            "-vf", vf,
+            *enc,
             "-bf", "0", *(["-g", str(idr_period)] if idr_period else []),
             "-f", codec, "-",
         ]
         self._err = tempfile.TemporaryFile()
         self._p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=stream, stderr=self._err)
+        _enlarge_pipe(self._p.stdin)
         self.n = 0
+        self._aborted = False
+        self._write_err: BaseException | None = None
+        self._q: queue.Queue[np.ndarray | None] | None = queue.Queue(maxsize=queue_size) if queue_size > 0 else None
+        self._thread: threading.Thread | None = None
+        if self._q is not None:
+            self._thread = threading.Thread(target=self._writer_loop, daemon=True)
+            self._thread.start()
+
+    def _writer_loop(self) -> None:
+        assert self._q is not None and self._p.stdin is not None
+        try:
+            while not self._aborted:
+                item = self._q.get()
+                if item is None:
+                    return
+                try:
+                    self._p.stdin.write(item.data)
+                except OSError:
+                    if not self._aborted:
+                        self._write_err = FFmpegError(self._errors())
+                    return
+        except BaseException as e:
+            if not self._aborted:
+                self._write_err = e
 
     def write(self, frame_bgr: np.ndarray) -> None:
-        try:
-            self._p.stdin.write(np.ascontiguousarray(frame_bgr, dtype=np.uint8).data)
-        except OSError:
-            raise FFmpegError(self._errors()) from None
-        self.n += 1
+        if self._write_err is not None:
+            raise self._write_err
+        arr = np.ascontiguousarray(frame_bgr, dtype=np.uint8)
+        if self._q is None:
+            assert self._p.stdin is not None
+            try:
+                self._p.stdin.write(arr.data)
+            except OSError:
+                raise FFmpegError(self._errors()) from None
+            self.n += 1
+            return
+
+        while not self._aborted:
+            if self._write_err is not None:
+                raise self._write_err
+            try:
+                self._q.put(arr, timeout=0.5)
+                self.n += 1
+                return
+            except queue.Full:
+                continue
+        raise FFmpegError("ffmpeg encoder aborted")
 
     def close(self) -> None:
         try:
-            self._p.stdin.close()
-        except OSError:
-            pass
-        if self._p.wait() != 0:
-            raise FFmpegError(self._errors())
-        self._err.close()
+            if self._q is not None and self._thread is not None:
+                while self._thread.is_alive() and self._write_err is None and not self._aborted:
+                    try:
+                        self._q.put(None, timeout=0.5)
+                        break
+                    except queue.Full:
+                        continue
+                self._thread.join()
+            if self._p.stdin is not None and not self._p.stdin.closed:
+                try:
+                    self._p.stdin.close()
+                except OSError:
+                    pass
+            if self._write_err is not None:
+                raise self._write_err
+            if self._p.wait() != 0:
+                raise FFmpegError(self._errors())
+        finally:
+            if not self._err.closed:
+                self._err.close()
 
     def _errors(self) -> str:
+        # Close stdin before wait() so ffmpeg never deadlocks waiting for EOF on error
+        if self._p.stdin is not None and not self._p.stdin.closed:
+            try:
+                self._p.stdin.close()
+            except OSError:
+                pass
         rc = self._p.wait()
+        if self._err.closed:
+            return f"ffmpeg encoder ended ({rc})"
         self._err.seek(0)
         return f"ffmpeg encoder ended ({rc}): " + self._err.read().decode(errors="replace")[-2000:]
 
     def abort(self) -> None:
+        self._aborted = True
+        if self._q is not None:
+            while True:
+                try:
+                    self._q.get_nowait()
+                except queue.Empty:
+                    break
+            try:
+                self._q.put_nowait(None)
+            except queue.Full:
+                pass
         try:
-            self._p.kill()
+            if self._p.poll() is None:
+                self._p.kill()
+            if self._p.stdin is not None and not self._p.stdin.closed:
+                try:
+                    self._p.stdin.close()
+                except OSError:
+                    pass
+            if self._thread is not None:
+                self._thread.join(timeout=5.0)
             self._p.wait()
         finally:
-            self._err.close()
+            if not self._err.closed:
+                self._err.close()
 
 
-def concat_video_parts(part_paths: list[Path], src: Path, dst: Path, *, ffmpeg: str = "ffmpeg", subtitles: Path | None = None) -> None:
+def concat_video_parts(
+    part_paths: list[Path],
+    src: Path,
+    dst: Path,
+    *,
+    ffmpeg: str = "ffmpeg",
+    subtitles: Path | None = None,
+) -> None:
     """Losslessly concatenate multi-chip TPU video shards and re-mux original audio + subtitles."""
     with tempfile.TemporaryDirectory(prefix="kukkiri_concat_") as td:
         lst = Path(td) / "parts.txt"
-        lst.write_text("\n".join(f"file '{p.resolve().as_posix()}'" for p in part_paths) + "\n", encoding="utf-8")
+        lines = [f"file '{p.resolve().as_posix().replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'" for p in part_paths]
+        lst.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        is_mp4 = dst.suffix.lower() in (".mp4", ".mov")
+        audio_codecs = _audio_codecs(src)
+        if not audio_codecs or not is_mp4 or all(c in MP4_AUDIO for c in audio_codecs):
+            audio_args = ["-c:a", "copy"]
+        else:
+            audio_args = ["-c:a", "aac", "-b:a", "192k"]
+
+        sub_inputs: list[str] = []
+        sub_opts: list[str] = []
+        if subtitles is not None:
+            same_src = subtitles.resolve() == src.resolve()
+            sub_opts, _ = subtitle_options(subtitle_codecs(subtitles), dst, 1 if same_src else 2)
+            if sub_opts and not same_src:
+                sub_inputs = ["-i", str(subtitles)]
+
         cmd = [
-            ffmpeg, "-y", "-loglevel", "error",
+            ffmpeg, "-y", "-nostdin", "-loglevel", "error",
             "-f", "concat", "-safe", "0", "-i", str(lst),
             "-i", str(src),
+            *sub_inputs,
             "-map", "0:v:0", "-map", "1:a?",
-            "-c:v", "copy", "-c:a", "copy",
+            "-c:v", "copy",
+            *audio_args,
+            *sub_opts,
         ]
-        if subtitles is not None:
-            cmd += ["-map", "1:s?", "-c:s", "copy" if dst.suffix.lower() == ".mkv" else "mov_text"]
-        if dst.suffix.lower() == ".mp4":
+        if is_mp4:
             cmd += ["-movflags", "+faststart"]
         cmd.append(str(dst))
         proc = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
@@ -412,10 +828,13 @@ __all__ = [
     "TpuFrameStore",
     "TpuVideoWriter",
     "concat_video_parts",
+    "cut_section_sw",
+    "ensure_muxable_audio",
     "fit_codec",
     "fragment_idr_period",
     "output_size",
     "prepare_section",
+    "probe_ffmpeg_capabilities",
     "repair_source_sw",
     "stream_rate",
     "subtitle_source",
