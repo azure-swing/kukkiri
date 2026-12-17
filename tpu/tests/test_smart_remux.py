@@ -84,8 +84,84 @@ def test_cli_smart_remux_flag() -> None:
     p = build_parser()
     a1 = p.parse_args(["restore", "in.mp4"])
     assert a1.smart_remux is True
-    a2 = p.parse_args(["restore", "in.mp4", "--no-smart-remux"])
+    assert a1.scan_workers == 0
+    a2 = p.parse_args(["restore", "in.mp4", "--no-smart-remux", "--scan-workers", "4"])
     assert a2.smart_remux is False
+    assert a2.scan_workers == 4
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+def test_parallel_fast_scan_and_prefetcher(tmp_path: Path) -> None:
+    """Verify multi-way parallel fast_scan_mosaics (2 shards) caches exact detections & SpanPrefetcher decodes cleanly."""
+    from tpu.detector_jax import Detection
+    from tpu.smart_remux import SpanPrefetcher, fast_scan_mosaics
+
+    src = tmp_path / "scan_src.mp4"
+    # 8 GOPs x 15 frames = 120 frames @ 30fps (4 seconds)
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-nostdin", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=30:duration=4",
+            "-c:v", "libx264", "-profile:v", "main", "-pix_fmt", "yuv420p",
+            "-g", "15", "-keyint_min", "15", "-sc_threshold", "0", "-bf", "0",
+            str(src),
+        ],
+        check=True,
+    )
+    idx = index_gops(src)
+    assert idx.compatible and len(idx.gops) == 8
+
+    # Mock detector that emits a mosaic on every frame (triggers tracks across both shards!)
+    class _FakeDet:
+        resolution = 64
+        batch_size = 16
+
+        def detect_resized_u8(self, batch_u8, n, orig_hw):
+            assert batch_u8.shape == (16, 64, 64, 3)
+            out = []
+            for _ in range(n):
+                out.append([Detection(box=(10, 10, 50, 50), score=0.95, label=0, mask=None)])
+            return out
+
+    scan = fast_scan_mosaics(
+        src,
+        idx,
+        _FakeDet(),
+        stride=2,
+        cut_tv=0.9,
+        gap=4,
+        min_length=2,
+        scan_workers=2,
+        work_dir=tmp_path / "work",
+    )
+    assert scan.workers == 2
+    assert scan.n_scanned == 60
+    assert len(scan.detections_by_src_frame) == 60
+    assert len(scan.dirty_intervals) >= 1
+
+    # Verify SpanPrefetcher decodes a dirty GOP span into RAM asynchronously
+    segs = plan_gop_segments(idx, [(20, 40)], pad_frames=0, merge_gap_gops=0)
+    raw_parts = extract_gop_spans(src, idx, segs, tmp_path / "raw")
+    dirty_items = [(i, s, p) for i, (s, p) in enumerate(zip(segs, raw_parts)) if s.kind == "dirty"]
+    pf = SpanPrefetcher(
+        dirty_items,
+        stride=2,
+        batch=16,
+        budget_bytes=64 << 20,
+        min_window=32,
+        ffmpeg="ffmpeg",
+        prefetch_ahead=1,
+    )
+    got = pf.get_next()
+    assert got is not None
+    total_frames = 0
+    while True:
+        b = got.batch_q.get()
+        if b is None:
+            break
+        total_frames += len(b)
+    assert total_frames > 0
+    assert pf.get_next() is None
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")

@@ -139,6 +139,7 @@ class TpuConfig:
     ffmpeg: str = "ffmpeg"
     attention_backend: AttentionBackend = "auto"
     smart_remux: bool = True
+    scan_workers: int = 0  # 0 = auto parallel 384x384 scan decoders on multi-core TPU VMs
 
 
 @dataclass
@@ -276,21 +277,48 @@ def _fit_rect(rect: tuple[int, int, int, int], s: float, size: int) -> tuple[tup
     return (th, tw), ((size - th) // 2, (size - tw) // 2)
 
 
+_CROP_POOL: "ThreadPoolExecutor | None" = None
+
+
+def _get_crop_pool():
+    global _CROP_POOL
+    if _CROP_POOL is None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        _CROP_POOL = ThreadPoolExecutor(max_workers=min(4, max(1, os.cpu_count() or 1)), thread_name_prefix="tpu-crop")
+    return _CROP_POOL
+
+
 def build_fixed_canvas_np(track: Track, frames_idx: list[int], frames, size: int) -> ClipCanvas:
-    """Zero-PyTorch equivalent of ``kukkiri.geometry.build_fixed_canvas_gpu``."""
+    """Zero-PyTorch equivalent of ``kukkiri.geometry.build_fixed_canvas_gpu`` (multi-threaded OpenCV)."""
     hw = getattr(frames, "hw", None) or tuple(frames[frames_idx[0]].shape[:2])
     rect = clip_window(track, frames_idx, hw)
     x0, y0, x1, y1 = rect
     s = size / max(x1 - x0, y1 - y0)
     (th, tw), (top, left) = _fit_rect(rect, s, size)
+    bot, right = size - th - top, size - tw - left
     interp = cv2.INTER_AREA if s < 1.0 else cv2.INTER_CUBIC
-    crops = []
-    for i in frames_idx:
-        crop = cv2.resize(frames[i][y0:y1, x0:x1], (tw, th), interpolation=interp)
-        padded = cv2.copyMakeBorder(crop, top, size - th - top, left, size - tw - left, cv2.BORDER_REPLICATE)
-        crops.append(padded)
     n = len(frames_idx)
-    return ClipCanvas(list(frames_idx), [rect] * n, (s, s), [(th, tw)] * n, [(top, left)] * n, np.stack(crops))
+    out = np.empty((n, size, size, 3), dtype=np.uint8)
+
+    def _one(k_fi: tuple[int, int]) -> None:
+        k, fi = k_fi
+        crop = cv2.resize(frames[fi][y0:y1, x0:x1], (tw, th), interpolation=interp)
+        cv2.copyMakeBorder(crop, top, bot, left, right, cv2.BORDER_REPLICATE, dst=out[k])
+
+    if n >= 16:
+        # Prefetch frame references on caller thread (thread-safe), then resize/pad in parallel (OpenCV releases GIL)
+        slices = [frames[fi][y0:y1, x0:x1] for fi in frames_idx]
+
+        def _one_slice(k: int) -> None:
+            crop = cv2.resize(slices[k], (tw, th), interpolation=interp)
+            cv2.copyMakeBorder(crop, top, bot, left, right, cv2.BORDER_REPLICATE, dst=out[k])
+
+        list(_get_crop_pool().map(_one_slice, range(n)))
+    else:
+        for pair in enumerate(frames_idx):
+            _one(pair)
+    return ClipCanvas(list(frames_idx), [rect] * n, (s, s), [(th, tw)] * n, [(top, left)] * n, out)
 
 
 def lead_canvas_np(prev: dict, cc: ClipCanvas, frames, size: int) -> np.ndarray | None:
@@ -1163,35 +1191,36 @@ def _stream_copy_whole(
         raise FFmpegError(f"failed to stream-copy clean video: {proc.stderr[-1500:]}")
 
 
-def _restore_dirty_segment(
-    seg_src: Path,
+def _restore_dirty_segment_decoupled(
+    prefetched,
     seg_dst: Path,
+    ts_dst: Path,
     *,
-    seg_n_frames: int,
-    seg_start_frame: int,
     gop_index,
     stride: int,
     cap: int | None,
     config: TpuConfig,
-    det: JaxMosaicDetector,
+    scan_dets: dict[int, list],
+    scan_cuts: set[int],
     vsr: JaxVideoRestorer | None,
     ltx: JaxLtxRestorer | None,
     on_frame_done: Callable[[int], None] | None = None,
-) -> tuple[int, int, int, list[tuple[int, int]]]:
-    """Full-resolution TPU restore of one dirty GOP span into a codec-matched MP4 segment."""
-    from tpu.smart_remux import MatchedSegmentWriter
+) -> Callable[[], tuple[int, int, int, list[tuple[int, int]], Path]]:
+    """Stage 3 -> Stage 4: Restore one pre-decoded dirty GOP span on TPU using Stage-1 cached detections.
 
+    Never re-runs RF-DETR, never holds ``tpu_lock``, and returns a ``finish()`` callable as soon as
+    the TPU finishes its last inference clip so blending, ``libx264`` flushing, and Annex-B TS wrapping
+    overlap asynchronously on CPU while the TPU immediately starts the next dirty span.
+    """
+    from tpu.smart_remux import MatchedSegmentWriter, wrap_segment_to_ts
+
+    seg = prefetched.segment
+    frames = prefetched.frames
+    seg_n_frames = seg.n_frames
+    seg_start_frame = seg.start_frame
     window = max(CLIP, config.min_length - 1) + config.gap + 32
-    frames = TpuFrameStore(
-        seg_src,
-        batch=config.detect_batch,
-        scale_to=None,
-        budget_bytes=int(config.frame_budget_gb * (1 << 30)),
-        min_window=window,
-        stride=stride,
-        ffmpeg=config.ffmpeg,
-    )
     est_restored = max(1, -(-seg_n_frames // max(1, stride)))
+
     writer = MatchedSegmentWriter(
         seg_dst,
         gop_index,
@@ -1199,10 +1228,10 @@ def _restore_dirty_segment(
         max_bitrate=cap,
         preset=config.encoder_preset,
         ffmpeg=config.ffmpeg,
+        queue_size=256,
     )
 
     source = _JobSource(est_restored + 64, maxsize=256)
-    tpu_lock = threading.Lock() if getattr(det, "backend_used", None) == "jax" else None
     pstats: dict = {"n_frames": 0, "n_detections": 0, "n_tracks": 0, "tracks": [], "face_tracks": []}
     last_frame: list[np.ndarray | None] = [None]
 
@@ -1215,22 +1244,8 @@ def _restore_dirty_segment(
             if on_frame_done:
                 on_frame_done(w_cnt)
 
-    def _produce() -> None:
-        bq: queue.Queue = queue.Queue(maxsize=4)
-
-        def _feed() -> None:
-            try:
-                for b in frames.iter_batches():
-                    bq.put(b)
-            except BaseException as e:
-                pstats.setdefault("error", e)
-            finally:
-                bq.put(None)
-
-        feeder = threading.Thread(target=_feed, daemon=True)
-        feeder.start()
+    def _produce_cached() -> None:
         fi = 0
-        prev_hist = None
         tk = GappedTracker(max_gap=config.gap, min_length=config.min_length)
         em = _SpanEmitter(min_length=config.min_length)
         is_face: dict[int, bool] = {}
@@ -1274,21 +1289,25 @@ def _restore_dirty_segment(
 
         try:
             while True:
-                batch = bq.get()
+                batch = prefetched.batch_q.get()
                 if batch is None:
+                    if prefetched.error is not None:
+                        raise prefetched.error
                     break
                 if fi + len(batch) > len(source.pending):
                     extra = fi + len(batch) - len(source.pending) + 256
                     with source.lock:
                         source.pending = np.concatenate([source.pending, np.zeros(extra, np.int32)])
-                cuts, prev_hist = _cut_flags_np(batch, prev_hist, config.cut_tv)
-                if tpu_lock is not None:
-                    with tpu_lock:
-                        per_frame = det.detect_frames(batch, batch_size=config.detect_batch)
-                else:
-                    per_frame = det.detect_frames(batch, batch_size=config.detect_batch)
-                for frame, cut, dets in zip(batch, cuts, per_frame):
-                    dets = [d for d in dets if d.label in (MOSAIC_LABEL, FACE_LABEL)]
+                for frame in batch:
+                    src_fi = seg_start_frame + fi * stride
+                    # Lookup Stage-1 cached detections & scene cut (exact match or aligned stride neighbor)
+                    dets = scan_dets.pop(src_fi, None)
+                    if dets is None and stride > 1:
+                        aligned = src_fi - (src_fi % stride)
+                        dets = scan_dets.get(aligned, ())
+                    elif dets is None:
+                        dets = ()
+                    cut = (src_fi in scan_cuts) or (stride > 1 and (src_fi - (src_fi % stride)) in scan_cuts)
                     if cut and fi > 0:
                         _close(tk.finish())
                     pstats["n_detections"] += len(dets)
@@ -1305,21 +1324,17 @@ def _restore_dirty_segment(
             _close(tk.finish())
         except BaseException as e:
             pstats.setdefault("error", e)
-            frames.stop()
+            prefetched.stop()
         finally:
             pstats["n_frames"] = fi
-            while feeder.is_alive():
-                try:
-                    bq.get(timeout=0.5)
-                except queue.Empty:
-                    pass
-            feeder.join()
             source.close(fi)
 
-    producer = threading.Thread(target=_produce, daemon=True)
+    producer = threading.Thread(target=_produce_cached, name=f"tpu-track-{prefetched.seg_index}", daemon=True)
     producer.start()
+
     try:
-        touched = _consume_stream_tpu(
+        # TPU thread returns as soon as the final restoration job is enqueued into q_blend!
+        touched_ref, finish_tail = _consume_stream_tpu(
             source,
             frames,
             vsr,
@@ -1329,26 +1344,38 @@ def _restore_dirty_segment(
             vsr_batch=config.vsr_batch,
             max_ahead=max(window, frames.max_window // 2),
             layer_sink=None,
-            tpu_lock=tpu_lock,
+            tpu_lock=None,
+            defer_tail=True,
         )
-        producer.join()
-        if "error" in pstats:
-            raise pstats["error"]
-        # Guarantee exact frame count match with original GOP span (0 ms A/V drift)
-        if writer.n < seg_n_frames and last_frame[0] is not None:
-            pad = seg_n_frames - writer.n
-            writer.write(last_frame[0], times=pad)
-            if on_frame_done:
-                on_frame_done(pad)
-        writer.close()
     except BaseException:
-        frames.stop()
+        prefetched.stop()
         source.abort()
         producer.join(timeout=30)
         writer.abort()
         raise
 
-    return len(touched) * stride, int(pstats["n_tracks"]), int(source.n_jobs), list(pstats["face_tracks"])
+    def _finish_stage4() -> tuple[int, int, int, list[tuple[int, int]], Path]:
+        try:
+            finish_tail()
+            producer.join()
+            if "error" in pstats:
+                raise pstats["error"]
+            if writer.n < seg_n_frames and last_frame[0] is not None:
+                pad = seg_n_frames - writer.n
+                writer.write(last_frame[0], times=pad)
+                if on_frame_done:
+                    on_frame_done(pad)
+            writer.close()
+            wrap_segment_to_ts(seg_dst, ts_dst, codec_name=gop_index.codec_name, ffmpeg=config.ffmpeg)
+            return len(touched_ref) * stride, int(pstats["n_tracks"]), int(source.n_jobs), list(pstats["face_tracks"]), ts_dst
+        except BaseException:
+            prefetched.stop()
+            source.abort()
+            producer.join(timeout=30)
+            writer.abort()
+            raise
+
+    return _finish_stage4
 
 
 def _try_smart_remux(
@@ -1374,17 +1401,17 @@ def _try_smart_remux(
     ltx_restorer: JaxLtxRestorer | None,
     t0: float,
 ) -> tuple[TpuRestoreResult | None, JaxMosaicDetector | None]:
-    """Attempt Pass-1 384x384 fast scan + Pass-2 lossless GOP copy + dirty-only restore.
+    """4-stage decoupled fast-scan -> RAM pre-decode -> TPU restore -> async encode & lossless concat."""
+    from concurrent.futures import ThreadPoolExecutor
 
-    Returns ``(result, detector)``. When ``result`` is ``None``, the caller falls back
-    to standard single-pass ``_restore_once`` while reusing the already-loaded ``detector``.
-    """
     from tpu.smart_remux import (
+        SpanPrefetcher,
         concat_gop_segments,
         extract_gop_spans,
         fast_scan_mosaics,
         index_gops,
         plan_gop_segments,
+        wrap_segment_to_ts,
     )
 
     t_idx = time.time()
@@ -1420,7 +1447,7 @@ def _try_smart_remux(
         if progress:
             progress(TpuProgressEvent(pct, "fast_scan", done, total, eta))
 
-    dirty_intervals, n_scanned, scan_s = fast_scan_mosaics(
+    scan = fast_scan_mosaics(
         active_src,
         gop_index,
         det,
@@ -1429,13 +1456,15 @@ def _try_smart_remux(
         gap=config.gap,
         min_length=config.min_length,
         detect_batch=config.detect_batch,
+        scan_workers=config.scan_workers,
+        work_dir=work,
         ffmpeg=config.ffmpeg,
         progress=_scan_progress,
     )
 
     segments = plan_gop_segments(
         gop_index,
-        dirty_intervals,
+        scan.dirty_intervals,
         pad_frames=max(16, 8 * stride),
         merge_gap_gops=1,
     )
@@ -1446,10 +1475,12 @@ def _try_smart_remux(
     vid_dur = float(info.get("duration") or (gop_index.total_frames / max(float(gop_index.avg_frame_rate), 1e-3)))
 
     logger.info(
-        "TPU smart-remux scan: %d frames in %.1fs (%.1fx realtime); %d dirty span(s) (%.1f%%), %d clean span(s) (%.1f%% lossless GOP copy)",
-        n_scanned,
-        scan_s,
-        vid_dur / max(scan_s, 1e-3),
+        "TPU smart-remux scan (%d parallel decoders): %d frames in %.1fs (%.1fx realtime); "
+        "%d dirty span(s) (%.1f%%), %d clean span(s) (%.1f%% lossless GOP copy)",
+        scan.workers,
+        scan.n_scanned,
+        scan.scan_s,
+        vid_dur / max(scan.scan_s, 1e-3),
         n_dirty,
         100.0 * dirty_ratio,
         n_clean,
@@ -1490,109 +1521,174 @@ def _try_smart_remux(
         logger.info("TPU smart-remux: %.1f%% dirty (>85%%); falling back to single-pass full restore", 100.0 * dirty_ratio)
         return None, det
 
-    # Load restoration models ONCE (lazy-loaded only when mosaics actually exist)
-    if progress:
-        progress(TpuProgressEvent(0.0, "loading_models", 0, dirty_frames))
-    ltx = ltx_restorer
-    if use_ltx and ltx is None:
-        ltx = JaxLtxRestorer(
-            wdir,
-            version=version,
-            strength=config.ltx_strength,
-            quant_mode=config.quant_mode,
-            attention_backend=config.attention_backend,
-            buckets=config.ltx_buckets,
-            dtype=dtype,
-            vae_tile_frames=config.vae_tile_frames,
-        )
-        if config.warm:
-            ltx.warm(CLIP)
-    vsr = restorer
-    if vsr is None and (not use_ltx or config.ltx_min_size > 0.0):
-        vsr = JaxVideoRestorer(
-            wdir,
-            dtype=dtype,
-            buckets=config.vsr_buckets,
-            static_batch=config.vsr_batch,
-            ltx=ltx,
-            ltx_min_size=config.ltx_min_size,
-        )
-        if config.warm:
-            vsr.warm(CANVAS_SIZE, CLIP)
-
-    # Bitrate budget for dirty segments
-    src_bitrate = orig_bitrate or gop_index.bit_rate
-    floor = config.min_bitrate * gop_index.height * gop_index.width / (1920 * 1080)
-    cap = int(min(max(config.bitrate_factor * src_bitrate, floor), config.max_bitrate)) if src_bitrate else None
-    if config.bitrate_mbps:
-        cap = int(config.bitrate_mbps * 1e6)
-
+    # Extract all GOP spans (~0.6s) FIRST, then start Stage-2 RAM pre-decoding IMMEDIATELY so
+    # Dirty Span 0 is already decoding in RAM while LTX + BasicVSR++ load into TPU HBM!
     t_split = time.time()
     raw_parts = extract_gop_spans(active_src, gop_index, segments, work / "gop_raw")
     logger.info("TPU smart-remux: extracted %d GOP span(s) in %.2fs", len(raw_parts), time.time() - t_split)
 
+    window = max(CLIP, config.min_length - 1) + config.gap + 32
+    dirty_items = [
+        (seg_i, seg, raw_part)
+        for seg_i, (seg, raw_part) in enumerate(zip(segments, raw_parts))
+        if seg.kind == "dirty"
+    ]
+    prefetcher = SpanPrefetcher(
+        dirty_items,
+        stride=stride,
+        batch=config.detect_batch,
+        budget_bytes=int(config.frame_budget_gb * (1 << 30)),
+        min_window=window,
+        ffmpeg=config.ffmpeg,
+        prefetch_ahead=1,
+    )
+
     restored_dir = work / "gop_restored"
+    ts_dir = work / "ts_parts"
     restored_dir.mkdir(parents=True, exist_ok=True)
-    final_parts: list[Path] = []
-    dirty_done = 0
-    t_dirty_start = time.time()
-    last_log = [0.0]
+    ts_dir.mkdir(parents=True, exist_ok=True)
 
-    def _on_dirty_frames(cnt: int) -> None:
-        nonlocal dirty_done
-        dirty_done += cnt
-        now = time.time()
-        if progress and (now - last_log[0] > 2.0 or dirty_done >= dirty_frames):
-            last_log[0] = now
-            rate = dirty_done / max(now - t_dirty_start, 1e-3)
-            eta = max(0.0, dirty_frames - dirty_done) / max(rate, 1e-3)
-            progress(TpuProgressEvent(min(100.0, 100.0 * dirty_done / max(dirty_frames, 1)), "remaster", dirty_done, dirty_frames, eta))
+    # Stage-4 async CPU pool: wraps clean GOPs to .ts immediately & drains dirty blend+encode+TS in background!
+    encode_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="tpu-encode")
+    part_futures: dict[int, object] = {}
+    dirty_futures: list = []
 
-    total_touched = 0
-    total_tracks = 0
-    total_clips = 0
-    all_faces: list[tuple[int, int]] = []
-    dirty_idx = 0
-    for seg_i, (seg, raw_part) in enumerate(zip(segments, raw_parts)):
-        if seg.kind == "clean":
-            final_parts.append(raw_part)
-            continue
-        dirty_idx += 1
-        out_part = restored_dir / f"seg_{seg_i:04d}_restored.mp4"
-        logger.info(
-            "TPU smart-remux: restoring dirty span %d/%d (frames %d..%d, %d frames / %.1fs)",
-            dirty_idx,
-            n_dirty,
-            seg.start_frame,
-            seg.end_frame,
-            seg.n_frames,
-            seg.n_frames / max(float(gop_index.avg_frame_rate), 1e-3),
-        )
-        touched_n, tracks_n, clips_n, faces = _restore_dirty_segment(
-            raw_part,
-            out_part,
-            seg_n_frames=seg.n_frames,
-            seg_start_frame=seg.start_frame,
-            gop_index=gop_index,
-            stride=stride,
-            cap=cap,
-            config=config,
-            det=det,
-            vsr=vsr,
-            ltx=ltx,
-            on_frame_done=_on_dirty_frames,
-        )
-        total_touched += touched_n
-        total_tracks += tracks_n
-        total_clips += clips_n
-        all_faces.extend(faces)
-        final_parts.append(out_part)
+    try:
+        # Kick off clean-GOP TS wrapping in background while models load & TPU runs
+        for seg_i, (seg, raw_part) in enumerate(zip(segments, raw_parts)):
+            if seg.kind == "clean":
+                ts_path = ts_dir / f"part_{seg_i:04d}.ts"
+                part_futures[seg_i] = encode_pool.submit(
+                    wrap_segment_to_ts, raw_part, ts_path, codec_name=gop_index.codec_name, ffmpeg=config.ffmpeg
+                )
+
+        # Load restoration models ONCE while Dirty Span 0 is already pre-decoding in RAM!
+        if progress:
+            progress(TpuProgressEvent(0.0, "loading_models", 0, dirty_frames))
+        ltx = ltx_restorer
+        if use_ltx and ltx is None:
+            ltx = JaxLtxRestorer(
+                wdir,
+                version=version,
+                strength=config.ltx_strength,
+                quant_mode=config.quant_mode,
+                attention_backend=config.attention_backend,
+                buckets=config.ltx_buckets,
+                dtype=dtype,
+                vae_tile_frames=config.vae_tile_frames,
+            )
+            if config.warm:
+                ltx.warm(CLIP)
+        vsr = restorer
+        if vsr is None and (not use_ltx or config.ltx_min_size > 0.0):
+            vsr = JaxVideoRestorer(
+                wdir,
+                dtype=dtype,
+                buckets=config.vsr_buckets,
+                static_batch=config.vsr_batch,
+                ltx=ltx,
+                ltx_min_size=config.ltx_min_size,
+            )
+            if config.warm:
+                vsr.warm(CANVAS_SIZE, CLIP)
+
+        src_bitrate = orig_bitrate or gop_index.bit_rate
+        floor = config.min_bitrate * gop_index.height * gop_index.width / (1920 * 1080)
+        cap = int(min(max(config.bitrate_factor * src_bitrate, floor), config.max_bitrate)) if src_bitrate else None
+        if config.bitrate_mbps:
+            cap = int(config.bitrate_mbps * 1e6)
+
+        dirty_done = [0]
+        done_lock = threading.Lock()
+        t_dirty_start = time.time()
+        last_log = [0.0]
+
+        def _on_dirty_frames(cnt: int) -> None:
+            with done_lock:
+                dirty_done[0] += cnt
+                cur = dirty_done[0]
+                now = time.time()
+                if progress and (now - last_log[0] > 2.0 or cur >= dirty_frames):
+                    last_log[0] = now
+                    rate = cur / max(now - t_dirty_start, 1e-3)
+                    eta = max(0.0, dirty_frames - cur) / max(rate, 1e-3)
+                    progress(
+                        TpuProgressEvent(
+                            min(100.0, 100.0 * cur / max(dirty_frames, 1)),
+                            "remaster",
+                            cur,
+                            dirty_frames,
+                            eta,
+                        )
+                    )
+
+        # Stage 3: Dedicated TPU loop (never blocks on encode/flush of previous dirty spans!)
+        dirty_idx = 0
+        while True:
+            pf = prefetcher.get_next()
+            if pf is None:
+                break
+            dirty_idx += 1
+            seg = pf.segment
+            out_part = restored_dir / f"seg_{pf.seg_index:04d}_restored.mp4"
+            ts_part = ts_dir / f"part_{pf.seg_index:04d}.ts"
+            logger.info(
+                "TPU smart-remux: restoring dirty span %d/%d (frames %d..%d, %d frames / %.1fs, prefetched=%d)",
+                dirty_idx,
+                n_dirty,
+                seg.start_frame,
+                seg.end_frame,
+                seg.n_frames,
+                seg.n_frames / max(float(gop_index.avg_frame_rate), 1e-3),
+                pf.frames.decoded,
+            )
+            finish_fn = _restore_dirty_segment_decoupled(
+                pf,
+                out_part,
+                ts_part,
+                gop_index=gop_index,
+                stride=stride,
+                cap=cap,
+                config=config,
+                scan_dets=scan.detections_by_src_frame,
+                scan_cuts=scan.cuts_by_src_frame,
+                vsr=vsr,
+                ltx=ltx,
+                on_frame_done=_on_dirty_frames,
+            )
+            fut = encode_pool.submit(finish_fn)
+            part_futures[pf.seg_index] = fut
+            dirty_futures.append(fut)
+
+        # Drain Stage-4 background blend + encode + TS-wrap jobs
+        total_touched = 0
+        total_tracks = 0
+        total_clips = 0
+        all_faces: list[tuple[int, int]] = []
+        final_ts_parts: list[Path] = []
+        for seg_i, seg in enumerate(segments):
+            res = part_futures[seg_i].result()
+            if seg.kind == "clean":
+                final_ts_parts.append(res)
+            else:
+                touched_n, tracks_n, clips_n, faces, ts_p = res
+                total_touched += touched_n
+                total_tracks += tracks_n
+                total_clips += clips_n
+                all_faces.extend(faces)
+                final_ts_parts.append(ts_p)
+    except BaseException:
+        prefetcher.abort()
+        encode_pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    else:
+        encode_pool.shutdown(wait=True)
 
     if progress:
-        progress(TpuProgressEvent(99.0, "remux", dirty_done, dirty_frames, 2.0))
+        progress(TpuProgressEvent(99.0, "remux", dirty_done[0], dirty_frames, 2.0))
     t_cat = time.time()
     concat_gop_segments(
-        final_parts,
+        final_ts_parts,
         active_src,
         dst_path,
         codec_name=gop_index.codec_name,
@@ -1642,13 +1738,14 @@ def _consume_stream_tpu(
     max_ahead: int,
     layer_sink=None,
     tpu_lock: threading.Lock | None = None,
-) -> set[int]:
+    defer_tail: bool = False,
+):
     """Consume mosaic restoration jobs on TPU while overlapping blending & FFmpeg encoding."""
     frame_hw = frames.hw
     acc: dict = {}
     touched: set[int] = set()
     nxt = 0
-    q_blend: queue.Queue = queue.Queue(maxsize=4)
+    q_blend: queue.Queue = queue.Queue(maxsize=16)
     err: list[BaseException] = []
 
     def flush() -> None:
@@ -1788,18 +1885,30 @@ def _consume_stream_tpu(
             run_full()
     except BaseException as e:
         err.append(e)
-        raise
-    finally:
         while True:
             try:
                 q_blend.put(None, timeout=2.0)
                 break
             except queue.Full:
-                if err:
-                    break
-        tail.join(timeout=60 if err else None)
+                break
+        tail.join(timeout=60)
+        raise
 
-    if err:
-        raise err[0]
-    flush()
-    return touched
+    while True:
+        try:
+            q_blend.put(None, timeout=2.0)
+            break
+        except queue.Full:
+            if err:
+                break
+
+    def _finish_tail() -> set[int]:
+        tail.join()
+        if err:
+            raise err[0]
+        flush()
+        return touched
+
+    if defer_tail:
+        return touched, _finish_tail
+    return _finish_tail()

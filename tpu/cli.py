@@ -363,6 +363,7 @@ def _cmd_restore(args: argparse.Namespace) -> int:
         ffmpeg=args.ffmpeg,
         vae_tile_frames=args.vae_tile_frames,
         smart_remux=args.smart_remux,
+        scan_workers=args.scan_workers,
     )
 
     def _on_progress(ev: TpuProgressEvent) -> None:
@@ -467,6 +468,12 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Pass-1 384x384 fast scan + lossless GOP stream-copy for clean segments (default: on)",
+    )
+    pr.add_argument(
+        "--scan-workers",
+        type=int,
+        default=0,
+        help="Parallel FFmpeg 384x384 decoders for Pass-1 fast scan (0=auto)",
     )
     pr.add_argument("--ffmpeg", default="ffmpeg")
     pr.set_defaults(func=_cmd_restore)
