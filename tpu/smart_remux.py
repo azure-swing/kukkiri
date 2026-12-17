@@ -131,6 +131,197 @@ class ScanResult:
     workers: int
 
 
+@dataclass
+class ScannedWindow:
+    win_index: int
+    window: GopSegment
+    segments: list[GopSegment]
+    part_paths: list[Path]
+    detections_by_src_frame: dict[int, list]
+    cuts_by_src_frame: set[int]
+    n_scanned: int
+    scan_s: float
+    mode: str  # "burst" or "bg"
+
+
+def partition_gop_windows(gop_index: GopIndex, window_s: float = 120.0) -> list[GopSegment]:
+    """Partition closed GOPs into sequential ~``window_s``-second windows aligned to GOP boundaries."""
+    gops = gop_index.gops
+    n_gops = len(gops)
+    if n_gops == 0:
+        return []
+    target_s = max(10.0, float(window_s))
+    windows: list[GopSegment] = []
+    i = 0
+    while i < n_gops:
+        j = i + 1
+        acc_s = gops[i].duration_s
+        while j < n_gops and acc_s < target_s:
+            acc_s += gops[j].duration_s
+            j += 1
+        windows.append(
+            GopSegment(
+                kind="window",
+                start_gop=i,
+                end_gop=j,
+                start_frame=gops[i].start_frame,
+                end_frame=gops[j - 1].end_frame,
+            )
+        )
+        i = j
+
+    # Fold a tiny tail window (<35% of target duration) into the previous window
+    if len(windows) >= 2:
+        last = windows[-1]
+        last_dur = sum(gops[g].duration_s for g in range(last.start_gop, last.end_gop))
+        if last_dur < target_s * 0.35:
+            prev = windows[-2]
+            windows[-2] = GopSegment(
+                kind="window",
+                start_gop=prev.start_gop,
+                end_gop=last.end_gop,
+                start_frame=prev.start_frame,
+                end_frame=last.end_frame,
+            )
+            windows.pop()
+    return windows
+
+
+def plan_gop_segments_for_window(
+    gop_index: GopIndex,
+    window: GopSegment,
+    dirty_intervals: list[tuple[int, int]],
+    *,
+    pad_frames: int = 16,
+    merge_gap_gops: int = 1,
+) -> list[GopSegment]:
+    """Partition GOPs within a single ``window`` into alternating ``clean`` and ``dirty`` spans."""
+    g0, g1 = window.start_gop, window.end_gop
+    n_local = g1 - g0
+    if n_local <= 0:
+        return []
+
+    dirty_flags = [False] * n_local
+    if dirty_intervals:
+        expanded = [
+            (max(window.start_frame, int(s) - pad_frames), min(window.end_frame - 1, int(e) + pad_frames))
+            for s, e in dirty_intervals
+            if e >= s
+        ]
+        for local_i in range(n_local):
+            g = gop_index.gops[g0 + local_i]
+            gs, ge = g.start_frame, g.end_frame - 1
+            for s, e in expanded:
+                if s <= ge and e >= gs:
+                    dirty_flags[local_i] = True
+                    break
+
+    if merge_gap_gops > 0 and any(dirty_flags):
+        i = 0
+        while i < n_local:
+            if not dirty_flags[i]:
+                i += 1
+                continue
+            j = i + 1
+            while j < n_local and dirty_flags[j]:
+                j += 1
+            k = j
+            while k < n_local and not dirty_flags[k]:
+                k += 1
+            if k < n_local and (k - j) <= merge_gap_gops:
+                for m in range(j, k):
+                    dirty_flags[m] = True
+                continue
+            i = k
+
+    segments: list[GopSegment] = []
+    i = 0
+    while i < n_local:
+        kind = "dirty" if dirty_flags[i] else "clean"
+        j = i + 1
+        while j < n_local and (("dirty" if dirty_flags[j] else "clean") == kind):
+            j += 1
+        segments.append(
+            GopSegment(
+                kind=kind,
+                start_gop=g0 + i,
+                end_gop=g0 + j,
+                start_frame=gop_index.gops[g0 + i].start_frame,
+                end_frame=gop_index.gops[g0 + j - 1].end_frame,
+            )
+        )
+        i = j
+    return segments
+
+
+def extract_sub_gop_spans(
+    win_path: Path,
+    gop_index: GopIndex,
+    window: GopSegment,
+    sub_segments: list[GopSegment],
+    out_dir: Path,
+    *,
+    prefix: str = "sub",
+) -> list[Path]:
+    """Slice a single window MP4 into its clean/dirty sub-spans (0-copy if 1 span)."""
+    import av
+
+    if not sub_segments:
+        return []
+    if len(sub_segments) == 1 and sub_segments[0].start_frame == window.start_frame and sub_segments[0].end_frame == window.end_frame:
+        return [win_path]
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    paths: list[Path] = []
+    win_pts0 = gop_index.gops[window.start_gop].start_pts
+    base_frame = window.start_frame
+
+    inp = av.open(str(win_path))
+    try:
+        iv = inp.streams.video[0]
+        seg_i = 0
+        cur_seg = sub_segments[0]
+        cur_path = out_dir / f"{prefix}_{seg_i:04d}_{cur_seg.kind}.mp4"
+        out = av.open(str(cur_path), mode="w")
+        ov = out.add_stream_from_template(iv)
+        paths.append(cur_path)
+
+        shift = gop_index.gops[cur_seg.start_gop].start_pts - win_pts0
+        rel_pkt_idx = 0
+        try:
+            for pkt in inp.demux(iv):
+                if pkt.dts is None:
+                    continue
+                global_idx = base_frame + rel_pkt_idx
+                while global_idx >= cur_seg.end_frame:
+                    out.close()
+                    seg_i += 1
+                    if seg_i >= len(sub_segments):
+                        return paths
+                    cur_seg = sub_segments[seg_i]
+                    cur_path = out_dir / f"{prefix}_{seg_i:04d}_{cur_seg.kind}.mp4"
+                    out = av.open(str(cur_path), mode="w")
+                    ov = out.add_stream_from_template(iv)
+                    paths.append(cur_path)
+                    shift = gop_index.gops[cur_seg.start_gop].start_pts - win_pts0
+
+                if global_idx >= cur_seg.start_frame:
+                    pkt.stream = ov
+                    if pkt.pts is not None:
+                        pkt.pts -= shift
+                    pkt.dts -= shift
+                    out.mux(pkt)
+                rel_pkt_idx += 1
+        finally:
+            try:
+                out.close()
+            except Exception:
+                pass
+    finally:
+        inp.close()
+    return paths
+
+
 def _clean_color(val: str | None) -> str | None:
     if not val:
         return None
@@ -649,6 +840,319 @@ def fast_scan_mosaics(
     )
 
 
+class WindowedScanScheduler:
+    """Priority-driven lookahead S1 scanner that yields CPU to S2/S3/S4 once runway is built.
+
+    CPU scheduling policy:
+    - **Priority 1 (Startup burst on window 0)**: Uses ``burst_workers`` (default 2-3 decoders)
+      to scan the first ~``window_s`` seconds quickly so S2/S3/S4 start restoring within seconds
+      instead of waiting for a full-movie scan.
+    - **Priority 2 (Steady-state throttled background on windows 1..N-1)**: Drops down to
+      1 lightweight FFmpeg decoder (``bg_threads`` threads, default 4) so 85-90% of host vCPUs
+      belong to S2 (full-res decode), S3 (parallel crop/blend), and S4 (``libx264`` encode).
+    - **Lookahead backpressure**: Bounded output queue (``maxsize=lookahead_windows``) pauses S1
+      automatically with 0% CPU and 0% TPU whenever enough windows are queued ahead.
+    """
+
+    def __init__(
+        self,
+        src_path: Path,
+        gop_index: GopIndex,
+        det,
+        *,
+        tpu_lock: threading.Lock,
+        stride: int,
+        cut_tv: float,
+        gap: int,
+        min_length: int,
+        work_dir: Path,
+        ffmpeg: str = "ffmpeg",
+        window_s: float = 120.0,
+        lookahead_windows: int = 2,
+        burst_workers: int = 0,
+        bg_threads: int = 4,
+        progress: Callable[[float, int, int, float | None], None] | None = None,
+    ) -> None:
+        self.src_path = src_path
+        self.gop_index = gop_index
+        self.det = det
+        self.tpu_lock = tpu_lock
+        self.stride = stride
+        self.cut_tv = cut_tv
+        self.gap = gap
+        self.min_length = min_length
+        self.work_dir = work_dir
+        self.ffmpeg = ffmpeg
+        self.window_s = window_s
+        self.lookahead_windows = max(1, int(lookahead_windows))
+        self.bg_threads = max(2, int(bg_threads))
+        self.progress = progress
+
+        cpus = os.cpu_count() or 4
+        if burst_workers > 0:
+            self.burst_workers = burst_workers
+        else:
+            # Moderate startup burst (2-3 decoders) — fast runway without flooding all cores
+            self.burst_workers = min(3, max(1, cpus // 12))
+
+        self.windows = partition_gop_windows(gop_index, window_s=window_s)
+        self._out_q: queue.Queue[ScannedWindow | None] = queue.Queue(maxsize=self.lookahead_windows)
+        self._stop = threading.Event()
+        self._error: BaseException | None = None
+        self.total_scanned = 0
+        self.total_scan_s = 0.0
+        self._thread = threading.Thread(target=self._run, name="tpu-windowed-scan", daemon=True)
+        self._thread.start()
+
+    def _scan_window_burst(self, win_path: Path, win: GopSegment, w_idx: int):
+        n_win_gops = win.end_gop - win.start_gop
+        workers = min(self.burst_workers, max(1, n_win_gops // 4))
+        orig_hw = (self.gop_index.height, self.gop_index.width)
+        cpus = os.cpu_count() or 4
+
+        if workers <= 1 or n_win_gops < 8:
+            return [
+                _scan_one_shard(
+                    win_path,
+                    start_frame=win.start_frame,
+                    stride=self.stride,
+                    orig_hw=orig_hw,
+                    det=self.det,
+                    tpu_lock=self.tpu_lock,
+                    cut_tv=self.cut_tv,
+                    ffmpeg=self.ffmpeg,
+                    dec_threads=max(2, min(12, cpus // 2)),
+                    flt_threads=max(2, min(6, cpus // 4)),
+                )
+            ]
+
+        shard_segs: list[GopSegment] = []
+        for w in range(workers):
+            lg0 = win.start_gop + (w * n_win_gops) // workers
+            lg1 = win.start_gop + ((w + 1) * n_win_gops) // workers
+            if lg1 > lg0:
+                shard_segs.append(
+                    GopSegment(
+                        kind="scan",
+                        start_gop=lg0,
+                        end_gop=lg1,
+                        start_frame=self.gop_index.gops[lg0].start_frame,
+                        end_frame=self.gop_index.gops[lg1 - 1].end_frame,
+                    )
+                )
+        sdir = self.work_dir / f"win_{w_idx:04d}_burst"
+        shard_paths = extract_sub_gop_spans(win_path, self.gop_index, win, shard_segs, sdir, prefix="burst")
+        dec_t = max(2, min(10, cpus // (workers * 2)))
+        flt_t = max(2, min(4, dec_t // 2))
+        with ThreadPoolExecutor(max_workers=len(shard_paths), thread_name_prefix="tpu-burst-scan") as pool:
+            futs = [
+                pool.submit(
+                    _scan_one_shard,
+                    sp,
+                    start_frame=seg.start_frame,
+                    stride=self.stride,
+                    orig_hw=orig_hw,
+                    det=self.det,
+                    tpu_lock=self.tpu_lock,
+                    cut_tv=self.cut_tv,
+                    ffmpeg=self.ffmpeg,
+                    dec_threads=dec_t,
+                    flt_threads=flt_t,
+                )
+                for sp, seg in zip(shard_paths, shard_segs)
+            ]
+            return [f.result() for f in futs]
+
+    def _run(self) -> None:
+        from tpu.pipeline import GappedTracker, is_face_track
+
+        try:
+            t_split = time.time()
+            if len(self.windows) == 1:
+                win_paths = [self.src_path]
+            else:
+                win_paths = extract_gop_spans(
+                    self.src_path, self.gop_index, self.windows, self.work_dir / "windows"
+                )
+            logger.info(
+                "TPU lookahead scheduler: prepared %d window(s) (~%.0fs each, burst=%d, bg_threads=%d, lookahead=%d) in %.2fs",
+                len(self.windows),
+                self.window_s,
+                self.burst_workers,
+                self.bg_threads,
+                self.lookahead_windows,
+                time.time() - t_split,
+            )
+
+            tk = GappedTracker(max_gap=self.gap, min_length=self.min_length)
+            tk.mosaic_at = lambda _fi, _cells: True
+            prev_tail_hist: np.ndarray | None = None
+            global_fi = 0
+            fi_to_src: dict[int, int] = {}
+            est_scan = max(1, -(-self.gop_index.total_frames // max(1, self.stride)))
+            t_start = time.time()
+
+            for w_idx, (win, win_path) in enumerate(zip(self.windows, win_paths)):
+                if self._stop.is_set():
+                    break
+                tw0 = time.time()
+                mode = "burst" if w_idx == 0 else "bg"
+                if mode == "burst":
+                    shard_results = self._scan_window_burst(win_path, win, w_idx)
+                else:
+                    # Steady-state low-CPU background scanner: 1 lightweight FFmpeg decoder
+                    shard_results = [
+                        _scan_one_shard(
+                            win_path,
+                            start_frame=win.start_frame,
+                            stride=self.stride,
+                            orig_hw=(self.gop_index.height, self.gop_index.width),
+                            det=self.det,
+                            tpu_lock=self.tpu_lock,
+                            cut_tv=self.cut_tv,
+                            ffmpeg=self.ffmpeg,
+                            dec_threads=self.bg_threads,
+                            flt_threads=max(2, self.bg_threads // 2),
+                        )
+                    ]
+
+                win_dets: dict[int, list] = {}
+                win_cuts: set[int] = set()
+                win_frames: list[int] = []
+                for dets_s, cuts_s, frames_s, first_h, last_h in shard_results:
+                    if prev_tail_hist is not None and first_h is not None and frames_s:
+                        if float(0.5 * np.abs(first_h - prev_tail_hist).sum()) > self.cut_tv:
+                            win_cuts.add(frames_s[0])
+                    win_dets.update(dets_s)
+                    win_cuts.update(cuts_s)
+                    win_frames.extend(frames_s)
+                    if last_h is not None:
+                        prev_tail_hist = last_h
+
+                dirty_intervals: list[tuple[int, int]] = []
+
+                def _collect_track(tr, *, active_tail: bool = False) -> None:
+                    if is_face_track(tr):
+                        return
+                    s_src = fi_to_src.get(tr.start, win.start_frame)
+                    e_src = (
+                        win.end_frame - 1
+                        if active_tail
+                        else min(win.end_frame - 1, fi_to_src.get(tr.end, win.end_frame - 1) + self.stride - 1)
+                    )
+                    s_clamped = max(win.start_frame, s_src)
+                    if e_src >= s_clamped:
+                        dirty_intervals.append((s_clamped, e_src))
+
+                for src_fi in win_frames:
+                    fi_to_src[global_fi] = src_fi
+                    if src_fi in win_cuts and global_fi > 0:
+                        for tr in tk.finish():
+                            _collect_track(tr)
+                    for tr in tk.push(global_fi, win_dets.get(src_fi, [])):
+                        _collect_track(tr)
+                    global_fi += 1
+
+                if w_idx == len(self.windows) - 1:
+                    for tr in tk.finish():
+                        _collect_track(tr)
+                else:
+                    # Keep tk alive across window boundary, while conservatively marking active tail dirty in this window
+                    for tr in tk.active:
+                        _collect_track(tr, active_tail=True)
+
+                # Prune old fi_to_src entries no longer referenced by active tracks
+                min_active = min((tr.start for tr in tk.active), default=global_fi)
+                for old_k in [k for k in fi_to_src if k < min_active]:
+                    fi_to_src.pop(old_k, None)
+
+                sub_segs = plan_gop_segments_for_window(
+                    self.gop_index,
+                    win,
+                    dirty_intervals,
+                    pad_frames=max(16, 8 * self.stride),
+                    merge_gap_gops=1,
+                )
+                sub_paths = extract_sub_gop_spans(
+                    win_path,
+                    self.gop_index,
+                    win,
+                    sub_segs,
+                    self.work_dir / f"win_{w_idx:04d}_spans",
+                    prefix=f"w{w_idx:03d}",
+                )
+                scan_dt = time.time() - tw0
+                self.total_scanned += len(win_frames)
+                self.total_scan_s += scan_dt
+
+                n_dirty_f = sum(s.n_frames for s in sub_segs if s.kind == "dirty")
+                win_dur = win.n_frames / max(float(self.gop_index.avg_frame_rate), 1e-3)
+                logger.info(
+                    "TPU S1 [%s] window %d/%d: %d frames in %.1fs (%.1fx realtime); %.1f%% dirty (%d dirty / %d clean span)",
+                    mode,
+                    w_idx + 1,
+                    len(self.windows),
+                    len(win_frames),
+                    scan_dt,
+                    win_dur / max(scan_dt, 1e-3),
+                    100.0 * n_dirty_f / max(1, win.n_frames),
+                    sum(1 for s in sub_segs if s.kind == "dirty"),
+                    sum(1 for s in sub_segs if s.kind == "clean"),
+                )
+                if self.progress and w_idx == 0:
+                    elapsed = time.time() - t_start
+                    self.progress(
+                        min(100.0, 100.0 * self.total_scanned / est_scan),
+                        self.total_scanned,
+                        est_scan,
+                        max(0.0, est_scan - self.total_scanned) / max(self.total_scanned / max(elapsed, 1e-3), 1e-3),
+                    )
+
+                sw = ScannedWindow(
+                    win_index=w_idx,
+                    window=win,
+                    segments=sub_segs,
+                    part_paths=sub_paths,
+                    detections_by_src_frame=win_dets,
+                    cuts_by_src_frame=win_cuts,
+                    n_scanned=len(win_frames),
+                    scan_s=scan_dt,
+                    mode=mode,
+                )
+                # Bounded put: automatically pauses S1 when lookahead_windows are already queued ahead!
+                while not self._stop.is_set():
+                    try:
+                        self._out_q.put(sw, timeout=0.5)
+                        break
+                    except queue.Full:
+                        continue
+        except BaseException as e:
+            self._error = e
+        finally:
+            while True:
+                try:
+                    self._out_q.put(None, timeout=0.5)
+                    break
+                except queue.Full:
+                    if self._stop.is_set():
+                        break
+
+    def get_next_window(self) -> ScannedWindow | None:
+        item = self._out_q.get()
+        if item is None and self._error is not None:
+            raise self._error
+        return item
+
+    def abort(self) -> None:
+        self._stop.set()
+        while True:
+            try:
+                self._out_q.get_nowait()
+            except queue.Empty:
+                break
+        self._thread.join(timeout=10.0)
+
+
 class PrefetchedSegment:
     """In-memory pre-decoded dirty GOP span backed by ``TpuFrameStore`` ring buffer."""
 
@@ -658,11 +1162,16 @@ class PrefetchedSegment:
         segment: GopSegment,
         raw_path: Path,
         frames: TpuFrameStore,
+        *,
+        scan_dets: dict[int, list] | None = None,
+        scan_cuts: set[int] | None = None,
     ) -> None:
         self.seg_index = seg_index
         self.segment = segment
         self.raw_path = raw_path
         self.frames = frames
+        self.scan_dets = scan_dets if scan_dets is not None else {}
+        self.scan_cuts = scan_cuts if scan_cuts is not None else set()
         self.batch_q: queue.Queue[list[np.ndarray] | None] = queue.Queue(maxsize=16)
         self.error: BaseException | None = None
         self._thread = threading.Thread(
@@ -686,6 +1195,115 @@ class PrefetchedSegment:
                 self.batch_q.get(timeout=0.2)
             except queue.Empty:
                 continue
+        self._thread.join(timeout=5.0)
+
+
+class DynamicSpanPrefetcher:
+    """Stage 2: Streaming background pre-decoder fed dynamically by ``WindowedScanScheduler``."""
+
+    def __init__(
+        self,
+        *,
+        stride: int,
+        batch: int,
+        budget_bytes: int,
+        min_window: int,
+        ffmpeg: str,
+        prefetch_ahead: int = 1,
+    ) -> None:
+        self._stride = stride
+        self._batch = batch
+        self._budget_bytes = budget_bytes
+        self._min_window = min_window
+        self._ffmpeg = ffmpeg
+        self._in_q: queue.Queue[tuple[int, GopSegment, Path, dict[int, list], set[int]] | None] = queue.Queue(maxsize=8)
+        self._out_q: queue.Queue[PrefetchedSegment | None] = queue.Queue(maxsize=max(1, prefetch_ahead))
+        self._stop = threading.Event()
+        self._error: BaseException | None = None
+        self._thread = threading.Thread(target=self._loop, name="tpu-dyn-prefetcher", daemon=True)
+        self._thread.start()
+
+    def submit(
+        self,
+        seg_id: int,
+        segment: GopSegment,
+        raw_path: Path,
+        scan_dets: dict[int, list],
+        scan_cuts: set[int],
+    ) -> None:
+        while not self._stop.is_set():
+            try:
+                self._in_q.put((seg_id, segment, raw_path, scan_dets, scan_cuts), timeout=0.5)
+                return
+            except queue.Full:
+                continue
+
+    def finish_inputs(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self._in_q.put(None, timeout=0.5)
+                return
+            except queue.Full:
+                continue
+
+    def _loop(self) -> None:
+        try:
+            while not self._stop.is_set():
+                try:
+                    item = self._in_q.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                if item is None:
+                    break
+                seg_id, seg, raw_path, scan_dets, scan_cuts = item
+                frames = TpuFrameStore(
+                    raw_path,
+                    batch=self._batch,
+                    scale_to=None,
+                    budget_bytes=self._budget_bytes,
+                    min_window=self._min_window,
+                    stride=self._stride,
+                    ffmpeg=self._ffmpeg,
+                )
+                pf = PrefetchedSegment(
+                    seg_id, seg, raw_path, frames, scan_dets=scan_dets, scan_cuts=scan_cuts
+                )
+                while not self._stop.is_set():
+                    try:
+                        self._out_q.put(pf, timeout=0.5)
+                        break
+                    except queue.Full:
+                        continue
+                else:
+                    pf.stop()
+                    break
+        except BaseException as e:
+            self._error = e
+        finally:
+            while True:
+                try:
+                    self._out_q.put(None, timeout=0.5)
+                    break
+                except queue.Full:
+                    if self._stop.is_set():
+                        break
+
+    def get_next(self) -> PrefetchedSegment | None:
+        item = self._out_q.get()
+        if item is None and self._error is not None:
+            raise self._error
+        return item
+
+    def abort(self) -> None:
+        self._stop.set()
+        for q in (self._in_q, self._out_q):
+            while True:
+                try:
+                    x = q.get_nowait()
+                    if isinstance(x, PrefetchedSegment):
+                        x.stop()
+                except queue.Empty:
+                    break
         self._thread.join(timeout=5.0)
 
 

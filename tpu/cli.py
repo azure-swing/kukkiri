@@ -364,6 +364,8 @@ def _cmd_restore(args: argparse.Namespace) -> int:
         vae_tile_frames=args.vae_tile_frames,
         smart_remux=args.smart_remux,
         scan_workers=args.scan_workers,
+        scan_window_s=args.scan_window_s,
+        lookahead_windows=args.lookahead_windows,
     )
 
     def _on_progress(ev: TpuProgressEvent) -> None:
@@ -473,7 +475,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--scan-workers",
         type=int,
         default=0,
-        help="Parallel FFmpeg 384x384 decoders for Pass-1 fast scan (0=auto)",
+        help="Burst FFmpeg 384x384 decoders for initial lookahead window (0=auto, 2-3)",
+    )
+    pr.add_argument(
+        "--scan-window-s",
+        type=float,
+        default=120.0,
+        help="Lookahead scan window duration in seconds (default: 120s)",
+    )
+    pr.add_argument(
+        "--lookahead-windows",
+        type=int,
+        default=2,
+        help="Pause background S1 scan once this many windows are queued ahead of S2/S3 (default: 2)",
     )
     pr.add_argument("--ffmpeg", default="ffmpeg")
     pr.set_defaults(func=_cmd_restore)

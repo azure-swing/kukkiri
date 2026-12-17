@@ -85,9 +85,123 @@ def test_cli_smart_remux_flag() -> None:
     a1 = p.parse_args(["restore", "in.mp4"])
     assert a1.smart_remux is True
     assert a1.scan_workers == 0
-    a2 = p.parse_args(["restore", "in.mp4", "--no-smart-remux", "--scan-workers", "4"])
+    assert a1.scan_window_s == 120.0
+    assert a1.lookahead_windows == 2
+    a2 = p.parse_args(
+        ["restore", "in.mp4", "--no-smart-remux", "--scan-workers", "3", "--scan-window-s", "90", "--lookahead-windows", "3"]
+    )
     assert a2.smart_remux is False
-    assert a2.scan_workers == 4
+    assert a2.scan_workers == 3
+    assert a2.scan_window_s == 90.0
+    assert a2.lookahead_windows == 3
+
+
+def test_partition_gop_windows_folds_short_tail() -> None:
+    from tpu.smart_remux import partition_gop_windows
+
+    # 10 GOPs x 2.0s = 20s; window_s=10s -> 2 exact windows of 5 GOPs each
+    idx = _fake_gop_index(10, 60)
+    wins = partition_gop_windows(idx, window_s=10.0)
+    assert [(w.start_gop, w.end_gop) for w in wins] == [(0, 5), (5, 10)]
+    assert sum(w.n_frames for w in wins) == idx.total_frames
+
+    # 11 GOPs x 2.0s = 22s; window_s=10s -> tiny 2s tail folds into window 1
+    idx11 = _fake_gop_index(11, 60)
+    wins11 = partition_gop_windows(idx11, window_s=10.0)
+    assert [(w.start_gop, w.end_gop) for w in wins11] == [(0, 5), (5, 11)]
+    assert sum(w.n_frames for w in wins11) == idx11.total_frames
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+def test_windowed_scan_scheduler_burst_then_bg(tmp_path: Path) -> None:
+    """Verify WindowedScanScheduler bursts window 0, drops to bg on window 1+, and feeds DynamicSpanPrefetcher."""
+    import threading
+
+    from tpu.detector_jax import Detection
+    from tpu.smart_remux import DynamicSpanPrefetcher, WindowedScanScheduler
+
+    src = tmp_path / "win_src.mp4"
+    # 12 seconds @ 30fps, 1s GOPs -> 12 GOPs (360 frames); window_s=10.0? Use 24s? Keep fast: 22s @ 10fps (220 frames, 1s GOPs)!
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-nostdin", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=96x64:rate=10:duration=22",
+            "-c:v", "libx264", "-profile:v", "main", "-pix_fmt", "yuv420p",
+            "-g", "10", "-keyint_min", "10", "-sc_threshold", "0", "-bf", "0",
+            str(src),
+        ],
+        check=True,
+    )
+    idx = index_gops(src)
+    assert idx.compatible and len(idx.gops) == 22
+
+    # Emit mosaics only on frames 10..29 (inside window 0) and 140..159 (inside window 1)
+    class _SelectiveDet:
+        resolution = 64
+        batch_size = 16
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def detect_resized_u8(self, batch_u8, n, orig_hw):
+            self.calls += 1
+            # Emit mosaic on every frame in window 0's first call and window 1
+            return [[Detection(box=(10, 10, 40, 40), score=0.9, label=0, mask=None)] for _ in range(n)]
+
+    det = _SelectiveDet()
+    sched = WindowedScanScheduler(
+        src,
+        idx,
+        det,
+        tpu_lock=threading.Lock(),
+        stride=1,
+        cut_tv=0.9,
+        gap=4,
+        min_length=2,
+        work_dir=tmp_path / "sched_work",
+        window_s=10.0,
+        lookahead_windows=1,
+        burst_workers=2,
+        bg_threads=2,
+    )
+    got_wins = []
+    while True:
+        sw = sched.get_next_window()
+        if sw is None:
+            break
+        got_wins.append(sw)
+
+    assert len(got_wins) == 2
+    assert got_wins[0].mode == "burst"
+    assert got_wins[1].mode == "bg"
+    assert sum(w.window.n_frames for w in got_wins) == idx.total_frames
+
+    # Feed first window's dirty segments into DynamicSpanPrefetcher
+    pf = DynamicSpanPrefetcher(
+        stride=1,
+        batch=16,
+        budget_bytes=32 << 20,
+        min_window=32,
+        ffmpeg="ffmpeg",
+        prefetch_ahead=1,
+    )
+    dirty_count = 0
+    for seg_i, (seg, path) in enumerate(zip(got_wins[0].segments, got_wins[0].part_paths)):
+        if seg.kind == "dirty":
+            pf.submit(seg_i, seg, path, got_wins[0].detections_by_src_frame, got_wins[0].cuts_by_src_frame)
+            dirty_count += 1
+    pf.finish_inputs()
+    assert dirty_count >= 1
+    got_pf = pf.get_next()
+    assert got_pf is not None
+    n_dec = 0
+    while True:
+        b = got_pf.batch_q.get()
+        if b is None:
+            break
+        n_dec += len(b)
+    assert n_dec == got_pf.segment.n_frames
+    assert pf.get_next() is None
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
