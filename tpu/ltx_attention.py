@@ -1,0 +1,223 @@
+"""Forward-only, noncausal attention for kiyo-ltx on TPU v6e.
+
+LTX concatenates [target, reference] before self-attention. Both halves
+have the same valid prefix, and queries attend across both halves. Text
+cross-attention instead has one contiguous sequence of keys. No quadratic
+mask, bias or attention matrix is passed between kernels.
+
+The TPU kernel streams KV through VMEM for a single query tile and head.
+The portable implementation uses the same FP32 online softmax recurrence
+with lax.scan, including on machines without a Pallas TPU compiler.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Literal
+
+import jax
+import jax.numpy as jnp
+from jax import lax
+
+AttentionBackend = Literal["auto", "jax", "pallas"]
+
+
+def _active(keys, valid, split: int):
+    if not split:
+        return keys < valid
+    return (keys < valid) | ((keys >= split) & (keys < split + valid))
+
+
+def _intersects(start, size: int, valid, split: int):
+    if not split:
+        return start < valid
+    return (start < valid) | ((start + size > split) & (start < split + valid))
+
+
+def _mask_scores(scores, start, valid, split: int):
+    """Most video tiles are entirely valid. Build a mask only on boundaries."""
+    end = start + scores.shape[1]
+    full = end <= valid
+    if split:
+        full |= ((start >= split) | (valid == split)) & (end <= split + valid)
+
+    def boundary(values):
+        cols = lax.broadcasted_iota(jnp.int32, values.shape, 1) + start
+        return jnp.where(_active(cols, valid, split), values, -jnp.inf)
+
+    return lax.cond(full, lambda x: x, boundary, scores)
+
+
+def _update(q, k, v, state, *, scale, start, valid, split):
+    """Update an unnormalized weighted sum. Divide just once after all KV tiles."""
+    peak, mass, acc = state
+    scores = lax.dot_general(q, k, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32)
+    # Subtract in dot-product units before scaling. This keeps tied maxima
+    # exactly at zero even when XLA fuses the multiply and subtraction.
+    if valid is not None:
+        scores = _mask_scores(scores, start, valid, split)
+    new_peak = jnp.maximum(peak, jnp.max(scores, axis=1, keepdims=True))
+    rescale = jnp.exp((peak - new_peak) * scale)
+    # Pallas stores one replicated row statistic per 128-lane vector. The
+    # portable variant keeps singleton columns and relies on broadcasting.
+    center = new_peak if peak.shape[1] == 1 else jnp.tile(new_peak, (1, k.shape[0] // 128))
+    numer = jnp.exp((scores - center) * scale)
+    weighted = lax.dot_general(numer.astype(v.dtype), v, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)
+    return new_peak, mass * rescale + jnp.sum(numer, axis=1, keepdims=True), acc * rescale + weighted
+
+
+def _finish(state, dtype):
+    _, mass, acc = state
+    # Empty query tiles may be skipped. All real queries have at least one key.
+    return (acc / jnp.maximum(mass, 1.0)).astype(dtype)
+
+
+def _pad_heads(x, block):
+    x = jnp.swapaxes(x, 1, 2)
+    extra = -x.shape[2] % block
+    return jnp.pad(x, ((0, 0), (0, 0), (0, extra), (0, 0))) if extra else x
+
+
+def _jax_attention(q, k, v, valid, split, scale, bq, bk, *, mask_tail):
+    """Serialize query tiles and KV tiles, with bounded score storage even on fallback."""
+    b, h, tq, dim = q.shape
+    tk = k.shape[2]
+    kv_index = jnp.arange(tk // bk, dtype=jnp.int32)
+    q_tiles = q.reshape(-1, bq, dim)
+    k_tiles = k.reshape(b * h, -1, bk, dim)
+    v_tiles = v.reshape(b * h, -1, bk, dim)
+
+    def query(i):
+        head = i // (tq // bq)
+        q_block = q_tiles[i]
+
+        def step(state, j):
+            start = j * bk
+
+            def include(carry):
+                return _update(
+                    q_block,
+                    k_tiles[head, j],
+                    v_tiles[head, j],
+                    carry,
+                    scale=scale,
+                    start=start,
+                    valid=valid if mask_tail else None,
+                    split=split,
+                )
+
+            if not split:
+                return include(state), None
+            return lax.cond(_intersects(start, bk, valid, split), include, lambda s: s, state), None
+
+        initial = (
+            jnp.full((bq, 1), jnp.finfo(jnp.float32).min, jnp.float32),
+            jnp.zeros((bq, 1), jnp.float32),
+            jnp.zeros((bq, dim), jnp.float32),
+        )
+
+        def run(_):
+            final, _ = lax.scan(step, initial, kv_index)
+            return _finish(final, q.dtype)
+
+        if not split:
+            return run(None)
+        live = _intersects((i % (tq // bq)) * bq, bq, valid, split)
+        return lax.cond(live, run, lambda _: jnp.zeros_like(q_block), None)
+
+    y = lax.map(query, jnp.arange(q_tiles.shape[0], dtype=jnp.int32))
+    return y.reshape(b, h, tq, dim)
+
+
+def _pallas_attention(q, k, v, valid, split, scale, bq, bk, *, interpret=False, mask_tail=True):
+    """One (batch, head, query) program accumulates all KV blocks in sequence."""
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    b, h, tq, dim = q.shape
+    nk = k.shape[2] // bk
+    # Q and output share the same index along the innermost sequential grid
+    # dimension. The running maximum, denominator and result stay in VMEM.
+    q_spec = pl.BlockSpec((None, None, bq, dim), lambda n, head, i, j, _: (n, head, i, 0))
+    kv_spec = pl.BlockSpec((None, None, bk, dim), lambda n, head, i, j, _: (n, head, j, 0))
+    scratch = (bq, 128)
+
+    def kernel(count_ref, q_ref, k_ref, v_ref, out_ref, peak_ref, mass_ref, acc_ref):
+        i, j = pl.program_id(2), pl.program_id(3)
+        count = count_ref[0]
+
+        @pl.when(j == 0)
+        def reset():
+            peak_ref[...] = jnp.full(scratch, jnp.finfo(jnp.float32).min, jnp.float32)
+            mass_ref[...] = jnp.zeros(scratch, jnp.float32)
+            acc_ref[...] = jnp.zeros(scratch, jnp.float32)
+
+        def accumulate():
+            state = (peak_ref[...], mass_ref[...], acc_ref[...])
+            peak, mass, acc = _update(
+                q_ref[...],
+                k_ref[...],
+                v_ref[...],
+                state,
+                scale=scale,
+                start=j * bk,
+                valid=count if mask_tail else None,
+                split=split,
+            )
+            peak_ref[...], mass_ref[...], acc_ref[...] = peak, mass, acc
+
+        if split:
+            both = _intersects(i * bq, bq, count, split) & _intersects(j * bk, bk, count, split)
+            pl.when(both)(accumulate)
+        else:
+            accumulate()
+
+        @pl.when(j == nk - 1)
+        def write():
+            out_ref[...] = _finish((peak_ref[...], mass_ref[...], acc_ref[...]), q_ref.dtype)
+
+    grid = pltpu.PrefetchScalarGridSpec(
+        num_scalar_prefetch=1,
+        grid=(b, h, tq // bq, nk),
+        in_specs=(q_spec, kv_spec, kv_spec),
+        out_specs=q_spec,
+        scratch_shapes=tuple(pltpu.VMEM(scratch, jnp.float32) for _ in range(3)),
+    )
+    params_type = getattr(pltpu, "CompilerParams", None) or pltpu.TPUCompilerParams
+    call = pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct(q.shape, q.dtype),
+        grid_spec=grid,
+        compiler_params=params_type(dimension_semantics=("parallel", "parallel", "parallel", "arbitrary")),
+        interpret=interpret,
+        name="ltx_video_attention" if split else "ltx_text_attention",
+    )
+    return call(valid.reshape(1), q, k, v)
+
+
+def ltx_attention(q, k, v, *, valid_tokens=None, backend: AttentionBackend = "auto", interpret=False):
+    """Attend over [B,T,H,D]. valid_tokens counts real keys in *each* video half."""
+    _, tq, heads, dim = q.shape
+    tk = k.shape[1]
+    if k.shape != v.shape or k.shape[0] != q.shape[0] or k.shape[2:] != (heads, dim) or not min(tq, tk):
+        raise ValueError(f"Incompatible LTX attention shapes {q.shape}, {k.shape}, {v.shape}")
+    if valid_tokens is not None and (tq != tk or tk % 2):
+        raise ValueError("Video conditioning requires equal target/reference halves")
+    split = tk // 2 if valid_tokens is not None else 0
+    valid = jnp.asarray(tk if valid_tokens is None else valid_tokens, dtype=jnp.int32)
+    use_pallas = backend == "pallas" or (backend == "auto" and jax.default_backend() == "tpu" and dim == 128)
+    if use_pallas and dim != 128:
+        raise ValueError("LTX TPU kernel requires head_dim=128")
+    if backend not in ("auto", "jax", "pallas"):
+        raise ValueError(f"Unknown LTX attention backend {backend!r}")
+    # v6e MXUs are 256x256. A 512-wide KV tile also divides both the
+    # 512x512 video sequence and the 1024-token text prompt exactly.
+    bq, bk = 256, 512
+    if not use_pallas:
+        bq, bk = min(bq, tq), min(bk, tk)
+    args = (_pad_heads(q, bq), _pad_heads(k, bk), _pad_heads(v, bk), valid, split, 1.0 / math.sqrt(dim), bq, bk)
+    if use_pallas:
+        y = _pallas_attention(*args, interpret=interpret, mask_tail=bool(split or tk % bk))
+    else:
+        y = _jax_attention(*args, mask_tail=bool(split or tk % bk))
+    return jnp.swapaxes(y[:, :, :tq], 1, 2)

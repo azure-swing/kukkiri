@@ -13,7 +13,6 @@ import argparse
 import json
 import logging
 import os
-import shutil
 import sys
 import time
 from pathlib import Path
@@ -22,6 +21,7 @@ from kukkiri.weights import MODELS, default_dir, download, missing, version_of
 from tpu.pipeline import TpuConfig, TpuProgressEvent, restore_video
 from tpu.runtime import configure_xla_cache, detect_tpu, preferred_compute_dtype
 from tpu.video_io import probe_ffmpeg_capabilities
+from tpu.weights import ensure_weights
 
 
 def _parse_seconds(text: str) -> float:
@@ -76,14 +76,24 @@ def _cmd_download(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_benchmark_attention(args: argparse.Namespace) -> int:
+    from tpu.benchmark_attention import benchmark_attention
+
+    configure_xla_cache(args.xla_cache)
+    report = benchmark_attention(
+        frames=args.frames, height=args.height, width=args.width, heads=args.heads, runs=args.runs, backend=args.attention,
+    )
+    print(json.dumps(report, indent=2))
+    return 0
+
+
 def _cmd_benchmark(args: argparse.Namespace) -> int:
     configure_xla_cache(args.xla_cache)
     info = detect_tpu()
     dtype = preferred_compute_dtype(info)
-    ver = version_of(args.model)
-    wdir = Path(args.weights) if args.weights else default_dir(ver)
-    if missing(wdir, ver):
-        download(wdir, version=ver)
+    if min(args.frames, args.runs) <= 0:
+        raise ValueError("frames and runs must be positive")
+    wdir, ver = ensure_weights(Path(args.weights) if args.weights else None, args.model, ltx_only=True)
 
     import numpy as np
 
@@ -92,7 +102,7 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
         from tpu.ltx_restorer import JaxLtxRestorer
 
         t_load = time.time()
-        ltx = JaxLtxRestorer(wdir, version=ver, quant_mode=args.quant, dtype=dtype)
+        ltx = JaxLtxRestorer(wdir, version=ver, quant_mode=args.quant, attention_backend=args.attention, dtype=dtype)
         load_s = time.time() - t_load
         clip = np.random.randint(0, 255, (args.frames, 512, 512, 3), dtype=np.uint8)
 
@@ -113,6 +123,7 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
                     "device": info.summary,
                     "model": f"kiyo-{ver}",
                     "quant": args.quant,
+                    "attention": ltx.cfg.attention_backend,
                     "frames": args.frames,
                     "load_s": round(load_s, 2),
                     "first_compile_s": round(warm_s, 2),
@@ -170,6 +181,7 @@ def _cmd_restore(args: argparse.Namespace) -> int:
     cfg = TpuConfig(
         model=args.model,
         quant_mode=args.quant,
+        attention_backend=args.attention,
         detector_backend=args.detector_backend,
         ltx_min_size=args.ltx_min_size,
         ltx_strength=args.ltx_strength,
@@ -229,10 +241,21 @@ def build_parser() -> argparse.ArgumentParser:
     pd.set_defaults(func=_cmd_download)
 
     # benchmark
+    pa = sub.add_parser("benchmark-attention", help="Check and time LTX kernels without model weights")
+    pa.add_argument("--attention", default="auto", choices=("auto", "pallas", "jax"))
+    pa.add_argument("--frames", type=int, default=97)
+    pa.add_argument("--height", type=int, default=512)
+    pa.add_argument("--width", type=int, default=512)
+    pa.add_argument("--heads", type=int, default=32)
+    pa.add_argument("--runs", type=int, default=3)
+    pa.add_argument("--xla-cache", default=None)
+    pa.set_defaults(func=_cmd_benchmark_attention)
+
     pb = sub.add_parser("benchmark", help="Benchmark compiled TPU steady-state throughput")
     pb.add_argument("--model", default="kiyo-ltx-v1.1", choices=MODELS)
     pb.add_argument("--weights", default=None)
     pb.add_argument("--quant", default="w8a16", choices=("w8a16", "w8a8"))
+    pb.add_argument("--attention", default="auto", choices=("auto", "pallas", "jax"), help="LTX attention backend")
     pb.add_argument("--frames", type=int, default=97)
     pb.add_argument("--runs", type=int, default=3)
     pb.add_argument("--xla-cache", default=None)
@@ -245,6 +268,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--model", default="kiyo-ltx-v1.1", choices=MODELS)
     pr.add_argument("--weights", default=None, help="Weights directory")
     pr.add_argument("--quant", default="w8a16", choices=("w8a16", "w8a8"), help="LTX INT8 linear mode on TPU")
+    pr.add_argument("--attention", default="auto", choices=("auto", "pallas", "jax"), help="LTX attention backend")
     pr.add_argument("--detector-backend", default="auto", choices=("auto", "jax", "ort"))
     pr.add_argument("--sensitivity", default="normal", choices=("low", "normal", "high"))
     pr.add_argument("--threshold", type=float, default=None)

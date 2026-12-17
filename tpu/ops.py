@@ -4,22 +4,18 @@ Design priorities for TPU v6e (Trillium):
 - Native NDHWC / NHWC tensor layouts for 3D/2D convolutions (zero layout transposes).
 - Native W8A8 (INT8 -> INT32 accumulation on v6e MXU) and W8A16 (INT8 weight storage,
   on-the-fly BF16 dequantization) quantized linear layers.
-- Fused scaled dot-product attention via `jax.nn.dot_product_attention` (XLA/Pallas
-  flash attention on TPU, automatic fallback on CPU/GPU).
+- LTX streaming attention lives in ``tpu.ltx_attention``.
 - Pure JAX `grid_sample` and `deform_conv2d` (DCNv2) matching PyTorch / torchvision.
 """
 
 from __future__ import annotations
 
-import logging
 import math
 from typing import Literal, Sequence
 
 import jax
 import jax.numpy as jnp
 from jax import lax
-
-logger = logging.getLogger(__name__)
 
 QuantMode = Literal["w8a16", "w8a8"]
 
@@ -157,7 +153,7 @@ def quantized_linear(
             - ``"w8a16"``: Keep weights in INT8 (50% HBM savings), dequantize on the fly
               to ``x.dtype`` (BF16 on TPU v6e) inside the XLA fused matmul.
             - ``"w8a8"``: Dynamic per-token INT8 activation quantization + native
-              INT8xINT8 -> INT32 dot_general (uses TPU v6e 1836 TOPS INT8 MXU),
+              INT8xINT8 -> INT32 dot_general,
               matching ``kukkiri.ltx.Int8Linear`` (falls back to W8A16 when token
               count ``<= 16`` to avoid VPU overhead and precision loss).
     """
@@ -180,107 +176,17 @@ def quantized_linear(
 
 
 # ---------------------------------------------------------------------------
-# Scaled Dot-Product Attention (Pallas TPU FlashAttention + XLA Fallback)
+# Scaled Dot-Product Attention
 # ---------------------------------------------------------------------------
 
 
-def _pallas_tpu_flash_attention(q: jax.Array, k: jax.Array, v: jax.Array, scale: float) -> jax.Array | None:
-    """Dispatch to Pallas TPU FlashAttention (O(T) memory) on TPU, padding non-128 lengths with SegmentIds."""
-    if jax.default_backend() != "tpu":
-        return None
-    b, q_len, _, head_dim = q.shape
-    k_len = k.shape[1]
-    if head_dim != 128 or q_len < 128 or k_len < 128:
-        return None
-    try:
-        from jax.experimental.pallas.ops.tpu.flash_attention import BlockSizes, SegmentIds, flash_attention
-    except Exception:
-        return None
-
-    # Pallas TPU flash_attention expects [B, H, T, D] with T divisible by 128.
-    # For arbitrary resolutions (e.g. --full-frame 720p/1080p), pad to next multiple of 128
-    # and mask padded KV tokens via SegmentIds (0=real, 1=pad) so they never enter softmax.
-    q_pad = (-q_len) % 128
-    k_pad = (-k_len) % 128
-    q_len_pad = q_len + q_pad
-    k_len_pad = k_len + k_pad
-
-    q_t = jnp.transpose(q, (0, 2, 1, 3))
-    k_t = jnp.transpose(k, (0, 2, 1, 3))
-    v_t = jnp.transpose(v, (0, 2, 1, 3))
-
-    if q_pad > 0:
-        q_t = jnp.pad(q_t, ((0, 0), (0, 0), (0, q_pad), (0, 0)))
-    if k_pad > 0:
-        k_t = jnp.pad(k_t, ((0, 0), (0, 0), (0, k_pad), (0, 0)))
-        v_t = jnp.pad(v_t, ((0, 0), (0, 0), (0, k_pad), (0, 0)))
-        # Keep all Q rows in segment 0 (so even discarded padded Q rows attend to real KVs without NaN),
-        # while padded KV columns sit in segment 1 and are completely masked out.
-        q_seg = jnp.zeros((b, q_len_pad), dtype=jnp.int32)
-        kv_seg = jnp.broadcast_to((jnp.arange(k_len_pad, dtype=jnp.int32) >= k_len).astype(jnp.int32)[None, :], (b, k_len_pad))
-        segment_ids = SegmentIds(q=q_seg, kv=kv_seg)
-    else:
-        segment_ids = None
-
-    bq = next((blk for blk in (512, 256, 128) if q_len_pad % blk == 0), 128)
-    bk = next((blk for blk in (512, 256, 128) if k_len_pad % blk == 0), 128)
-    block_sizes = BlockSizes(block_q=bq, block_k_major=bk, block_k=bk, block_b=1)
-
-    out_t = flash_attention(
-        q_t,
-        k_t,
-        v_t,
-        segment_ids=segment_ids,
-        causal=False,
-        sm_scale=scale,
-        block_sizes=block_sizes,
-    )
-    if q_pad > 0:
-        out_t = out_t[:, :, :q_len, :]
-    return jnp.transpose(out_t, (0, 2, 1, 3)).astype(q.dtype)
-
-
-def sdpa(
-    q: jax.Array,
-    k: jax.Array,
-    v: jax.Array,
-    bias: jax.Array | None = None,
-) -> jax.Array:
-    """Scaled dot-product attention for (B, T, H, D) tensors.
-
-    On TPU with compatible shapes (head_dim=128, seq_len multiple of 128, no bias),
-    dispatches to Pallas TPU FlashAttention so the O(T^2) score matrix (~5.7 GB for
-    97-frame LTX clips) is never materialized in HBM. Falls back cleanly to
-    ``jax.nn.dot_product_attention`` or FP32-softmax einsum otherwise.
-    """
-    head_dim = q.shape[-1]
-    scale = 1.0 / math.sqrt(head_dim)
-    if bias is None:
-        try:
-            pallas_out = _pallas_tpu_flash_attention(q, k, v, scale)
-            if pallas_out is not None:
-                return pallas_out
-        except Exception as e:
-            logger.debug("Pallas TPU flash_attention unavailable for shape %s: %s", q.shape, e)
-    if hasattr(jax.nn, "dot_product_attention"):
-        try:
-            return jax.nn.dot_product_attention(
-                q,
-                k,
-                v,
-                bias=bias.astype(q.dtype) if bias is not None else None,
-                scale=scale,
-                is_causal=False,
-            )
-        except Exception:
-            pass
-    # Universal numerically stable FP32-softmax fallback
-    scores = jnp.einsum("bthd,bshd->bhts", q.astype(jnp.float32), k.astype(jnp.float32)) * scale
+def sdpa(q: jax.Array, k: jax.Array, v: jax.Array, bias: jax.Array | None = None) -> jax.Array:
+    """Compatibility entry point. LTX calls its masked, tiled operator directly."""
     if bias is not None:
-        scores = scores + bias.astype(jnp.float32)
-    weights = jax.nn.softmax(scores, axis=-1)
-    out = jnp.einsum("bhts,bshd->bthd", weights, v.astype(jnp.float32))
-    return out.astype(q.dtype)
+        return jax.nn.dot_product_attention(q, k, v, bias=bias)
+    from tpu.ltx_attention import ltx_attention
+
+    return ltx_attention(q, k, v)
 
 
 # ---------------------------------------------------------------------------

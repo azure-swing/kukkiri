@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -48,14 +49,17 @@ def read_safetensors_numpy(
     *,
     prefix: str = "",
     keep_fn=None,
+    mmap: bool = False,
 ) -> tuple[dict[str, tuple[np.ndarray, str]], dict[str, Any]]:
     """Read tensors from safetensors into raw NumPy arrays (BF16 kept as uint16 views).
 
+    With mmap=True tensors are read-only views of one file mapping, paged in on demand.
     Returns ``(tensors, metadata)`` where ``tensors[stripped_key] = (np_array, st_dtype_str)``.
     """
     header, meta, base = read_safetensors_header(path)
     out: dict[str, tuple[np.ndarray, str]] = {}
     with open(path, "rb") as f:
+        mapping = np.memmap(f, mode="r", dtype=np.uint8) if mmap else None
         for name, info in sorted(header.items(), key=lambda kv: kv[1]["data_offsets"][0]):
             if prefix and not name.startswith(prefix):
                 continue
@@ -65,9 +69,15 @@ def read_safetensors_numpy(
             a, b = info["data_offsets"]
             dtype_str = info["dtype"]
             np_dtype = _ST_DTYPE_TO_NP[dtype_str]
-            f.seek(base + a)
-            raw = f.read(b - a)
-            arr = np.frombuffer(raw, dtype=np_dtype).reshape(info["shape"]).copy()
+            if mapping is not None:
+                if a < 0 or b < a or base + b > mapping.size:
+                    raise ValueError(f"Invalid safetensors offsets for {name}")
+                raw = mapping[base + a : base + b]
+                arr = np.frombuffer(raw, dtype=np_dtype)
+            else:
+                f.seek(base + a)
+                arr = np.fromfile(f, dtype=np_dtype, count=(b - a) // np.dtype(np_dtype).itemsize)
+            arr = arr.reshape(info["shape"])
             out[stripped] = (arr, dtype_str)
     return out, meta
 
@@ -75,7 +85,7 @@ def read_safetensors_numpy(
 def raw_to_jax(arr: np.ndarray, dtype_str: str, target_dtype: jnp.dtype | None = None) -> jax.Array:
     """Convert a raw NumPy array + safetensors dtype tag into a JAX array."""
     if dtype_str == "BF16":
-        x = jax.lax.bitcast_convert_type(jnp.asarray(arr, dtype=jnp.uint16), jnp.bfloat16)
+        x = jnp.asarray(arr.view(jnp.bfloat16))
     else:
         x = jnp.asarray(arr)
     if target_dtype is not None and x.dtype != target_dtype:
@@ -89,6 +99,29 @@ def raw_to_f32_np(arr: np.ndarray, dtype_str: str) -> np.ndarray:
         u32 = arr.astype(np.uint32) << 16
         return u32.view(np.float32)
     return arr.astype(np.float32, copy=False)
+
+
+@partial(jax.jit, donate_argnums=(0, 1))
+def merge_stacked_lora(weights, scales, a, b, strength):
+    """Merge into final [layers, in, out] INT8 buffers, one layer at a time.
+
+    The second adapter dimension is the number of projections (1, KV or QKV).
+    Donating the stacked weights lets XLA update each layer in place. Only a
+    single layer's delta is live, and no merged matrix returns to the host.
+    """
+    def update(i, state):
+        w, sc = state
+        delta = jnp.matmul(b[i].astype(jnp.float32), a[i].astype(jnp.float32))
+        delta = delta.reshape(-1, w.shape[1]).T
+        full = w[i].astype(jnp.float32) * sc[i][None, :] + delta * strength
+        scale = jnp.maximum(jnp.max(jnp.abs(full), axis=0), 1e-12) / 127.0
+        quant = jnp.clip(jnp.round(full / scale[None, :]), -127, 127).astype(jnp.int8)
+        return (
+            jax.lax.dynamic_update_index_in_dim(w, quant, i, axis=0),
+            jax.lax.dynamic_update_index_in_dim(sc, scale, i, axis=0),
+        )
+
+    return jax.lax.fori_loop(0, weights.shape[0], update, (weights, scales))
 
 
 def merge_lora_into_state_numpy(
@@ -110,7 +143,7 @@ def merge_lora_into_state_numpy(
         raise RuntimeError(
             f"the kiyo-ltx adapter is missing ({adapter_path}); download it with the model weights"
         )
-    lora_tensors, _ = read_safetensors_numpy(adapter_path)
+    lora_tensors, _ = read_safetensors_numpy(adapter_path, mmap=True)
     done = 0
 
     @jax.jit
@@ -135,7 +168,7 @@ def merge_lora_into_state_numpy(
         return jax.vmap(_one)(w_fp, lora_a, lora_b)
 
     # Group LoRA pairs by (quant_mode, w_shape, a_shape, b_shape, a_dt, b_dt) so identical shapes
-    # across the 48 transformer layers merge in batched jax.vmap chunks instead of 384 sequential syncs.
+    # across the 48 transformer layers merge in batched jax.vmap chunks instead of per-pair syncs.
     groups: dict[tuple, list[tuple[str, str, str, str | None]]] = {}
     for a_key in [k for k in lora_tensors if k.endswith(".lora_A.weight")]:
         name = a_key.removeprefix("diffusion_model.").removesuffix(".lora_A.weight")
@@ -210,13 +243,28 @@ def ensure_weights(
     model: str = "kiyo-ltx-v1.1",
     *,
     download_missing: bool = True,
+    ltx_only: bool = False,
+    strength: float = 1.0,
     log=print,
 ) -> tuple[Path, str]:
     """Ensure model weights exist on disk (downloading via kukkiri.weights if needed)."""
     version = kweights.version_of(model)
     dest = Path(weights_dir) if weights_dir else kweights.default_dir(version)
-    if download_missing and kweights.missing(dest, version):
-        kweights.download(dest, version=version, log=log)
+    if download_missing:
+        extra = kweights.adapter_extra(version, strength) if kweights.is_ltx(version) else 0.0
+        if ltx_only and kweights.is_ltx(version):
+            # Full-frame and model-only benchmarks can run from a standalone
+            # LTX directory, without downloading unrelated detector files.
+            required = list(kweights.ltx_paths(dest, version))
+            if extra and kweights.has_adapter(version):
+                required.append(kweights.lora_path(dest, version))
+            missing = any(not path.is_file() for path in required)
+        else:
+            missing = bool(kweights.missing(dest, version))
+        if missing:
+            kweights.download(dest, version=version, log=log)
+        if extra and version in kweights.LORAS:
+            kweights.fetch_lora(dest, version, log=log)
     return dest, version
 
 
