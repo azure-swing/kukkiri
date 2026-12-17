@@ -25,6 +25,7 @@ from kukkiri.weights import adapter_extra, lora_path, ltx_paths
 from tpu.ltx_attention import AttentionBackend
 from tpu.ltx_transformer import (
     LtxTransformerConfig,
+    build_abstract_ltx_params,
     cache_prompt_kv,
     load_ltx_transformer_params,
     precompute_rope_freqs,
@@ -212,10 +213,10 @@ class JaxLtxRestorer:
         dtype: jnp.dtype | None = None,
         vae_tile_frames: int = 0,
     ) -> None:
-        if attention_backend not in ("auto", "jax", "pallas"):
+        if attention_backend not in ("auto", "jax", "pallas", "flash"):
             raise ValueError(f"Unknown LTX attention backend {attention_backend!r}")
-        if attention_backend == "pallas" and jax.default_backend() != "tpu":
-            raise ValueError("--attention pallas requires a TPU")
+        if attention_backend in ("pallas", "flash") and jax.default_backend() != "tpu":
+            raise ValueError(f"--attention {attention_backend} requires a TPU")
         self.weights_dir = Path(weights_dir)
         self.version = version
         self.strength = strength
@@ -241,7 +242,7 @@ class JaxLtxRestorer:
 
         self._auto_attention = attention_backend == "auto"
         if self._auto_attention:
-            attention_backend = "pallas" if jax.default_backend() == "tpu" and self.cfg.attention_head_dim == 128 else "jax"
+            attention_backend = "flash" if jax.default_backend() == "tpu" and self.cfg.attention_head_dim == 128 else "jax"
         self._set_attention_backend(attention_backend)
         self._rng_key = jax.random.PRNGKey(SEED)
         self._lead_strength_zero = jnp.float32(0.0)
@@ -280,7 +281,7 @@ class JaxLtxRestorer:
                 ):
                     raise
                 nxt: AttentionBackend = (
-                    "flash" if (cur == "pallas" and jax.default_backend() == "tpu") else "jax"
+                    "pallas" if (cur == "flash" and jax.default_backend() == "tpu") else "jax"
                 )
                 logger.warning("TPU %s attention unavailable, switching to %s: %s", cur, nxt, error)
                 self._set_attention_backend(nxt)
@@ -355,3 +356,102 @@ class JaxLtxRestorer:
         out_bgr = np.ascontiguousarray(out_bgr_full[0, :n])
         logger.debug("TPU LTX clip %d frames (bucket %d, %dx%d): %.2f s", n, m, w, h, time.time() - t0)
         return out_bgr
+
+
+def precompile_ltx_denoise(
+    header: dict,
+    meta: dict,
+    *,
+    prompt_shape: tuple[int, ...] = (1, 1024, 4096),
+    quant_mode: QuantMode = "w8a16",
+    attention_backend: AttentionBackend = "auto",
+    dtype: jnp.dtype | None = None,
+    buckets: tuple[int, ...] = (CLIP,),
+    canvas: int = 512,
+) -> dict[str, object]:
+    """Precompile the LTX-2.5 unified denoise XLA executable using zero-HBM abstract shapes.
+
+    Writes directly into JAX's persistent compilation cache (``jax_compilation_cache_dir``)
+    so compilation can overlap with downloading the 13+ GB transformer safetensors file.
+    """
+    if attention_backend not in ("auto", "jax", "pallas", "flash"):
+        raise ValueError(f"Unknown LTX attention backend {attention_backend!r}")
+    if attention_backend in ("pallas", "flash") and jax.default_backend() != "tpu":
+        raise ValueError(f"--attention {attention_backend} requires a TPU")
+
+    dt = dtype if dtype is not None else preferred_compute_dtype()
+    cfg, tr_params_sds = build_abstract_ltx_params(
+        header,
+        meta,
+        prompt_shape=prompt_shape,
+        sigmas=SIGMAS[:-1],
+        dtype=dt,
+    )
+    auto_att = attention_backend == "auto"
+    resolved: AttentionBackend = (
+        ("flash" if jax.default_backend() == "tpu" and cfg.attention_head_dim == 128 else "jax")
+        if auto_att
+        else attention_backend
+    )
+
+    h_lat = canvas // SCALE_HW
+    w_lat = canvas // SCALE_HW
+    key_sample = jax.random.PRNGKey(SEED)
+    rng_sds = jax.ShapeDtypeStruct(key_sample.shape, key_sample.dtype)
+    strength_sds = jax.ShapeDtypeStruct((), jnp.float32)
+    context_sds = jax.ShapeDtypeStruct(prompt_shape, dt)
+    valid_tokens_sds = jax.ShapeDtypeStruct((), jnp.int32)
+
+    unique_buckets = tuple(dict.fromkeys(select_bucket(pad_len(int(b)), DEFAULT_LTX_FRAME_BUCKETS) for b in buckets))
+    t0 = time.time()
+    compiled_buckets: list[int] = []
+
+    for bucket in unique_buckets:
+        f_lat = (bucket - 1) // SCALE_T + 1
+        lead_f_lat = min((LEAD - 1) // SCALE_T + 1, f_lat)
+        ref_sds = jax.ShapeDtypeStruct((1, f_lat, h_lat, w_lat, cfg.in_channels), dt)
+        lead_sds = jax.ShapeDtypeStruct((1, lead_f_lat, h_lat, w_lat, cfg.in_channels), dt)
+
+        while True:
+            cur_cfg = replace(cfg, attention_backend=resolved)
+            denoise_jit = jax.jit(partial(_denoise_core, cfg=cur_cfg, quant_mode=quant_mode))
+            try:
+                t_b = time.time()
+                denoise_jit.lower(
+                    ref_sds,
+                    lead_sds,
+                    strength_sds,
+                    rng_sds,
+                    context_sds,
+                    tr_params_sds,
+                    valid_tokens=valid_tokens_sds,
+                ).compile()
+                logger.info(
+                    "TPU precompile: LTX denoise bucket=%d (%dx%d, attention=%s, quant=%s) ready in %.1fs",
+                    bucket,
+                    canvas,
+                    canvas,
+                    resolved,
+                    quant_mode,
+                    time.time() - t_b,
+                )
+                compiled_buckets.append(bucket)
+                break
+            except Exception as error:
+                if not auto_att or resolved not in ("flash", "pallas"):
+                    raise
+                detail = f"{type(error).__module__} {error}".lower()
+                if any(tag in detail for tag in ("resource_exhausted", "out of memory", "hbm allocation")):
+                    raise
+                nxt: AttentionBackend = (
+                    "pallas" if (resolved == "flash" and jax.default_backend() == "tpu") else "jax"
+                )
+                logger.warning("TPU precompile: %s unavailable, switching to %s: %s", resolved, nxt, error)
+                resolved = nxt
+
+    return {
+        "backend": resolved,
+        "quant": quant_mode,
+        "buckets": compiled_buckets,
+        "compile_s": round(time.time() - t0, 2),
+    }

@@ -117,33 +117,40 @@ def test_only_auto_retries_pallas_lowering_errors(monkeypatch):
         model._denoise(None, None, None, 1)
 
 
-def test_auto_attention_tpu_fallback_chain_pallas_flash_jax(monkeypatch):
+def test_auto_attention_tpu_fallback_chain_flash_pallas_jax(monkeypatch):
     model = object.__new__(JaxLtxRestorer)
-    model.cfg = LtxTransformerConfig(attention_backend="pallas")
+    model.cfg = LtxTransformerConfig(attention_backend="flash")
     model._rng_key = model.context = model.tr_params = None
     model._auto_attention = True
     monkeypatch.setattr(jax, "default_backend", lambda: "tpu")
 
     tried = []
 
-    def fail_pallas(*args, **kwargs):
+    def fail_flash(*args, **kwargs):
         tried.append(model.cfg.attention_backend)
-        raise ValueError("Cannot lower pallas_call on platform tpu")
+        raise ModuleNotFoundError("No module named 'jax.experimental.pallas.ops.tpu.flash_attention'")
 
     def switch(backend):
         model.cfg = LtxTransformerConfig(attention_backend=backend)
-        if backend == "flash":
-            def fail_flash(*args, **kwargs):
-                tried.append("flash")
-                raise ModuleNotFoundError("No module named 'jax.experimental.pallas.ops.tpu.flash_attention'")
-            model._denoise_jit = fail_flash
+        if backend == "pallas":
+            def fail_pallas(*args, **kwargs):
+                tried.append("pallas")
+                raise ValueError("Cannot lower pallas_call on platform tpu")
+            model._denoise_jit = fail_pallas
         else:
             model._denoise_jit = lambda *args, **kwargs: (backend, kwargs["valid_tokens"])
 
-    model._denoise_jit = fail_pallas
+    model._denoise_jit = fail_flash
     monkeypatch.setattr(model, "_set_attention_backend", switch)
     assert model._denoise(None, None, None, 5) == ("jax", 5)
-    assert tried == ["pallas", "flash"]
+    assert tried == ["flash", "pallas"]
+
+
+def test_restorer_validates_flash_backend_requires_tpu(tmp_path):
+    with pytest.raises(ValueError, match="--attention flash requires a TPU"):
+        JaxLtxRestorer(tmp_path, attention_backend="flash")
+    with pytest.raises(ValueError, match="Unknown LTX attention backend"):
+        JaxLtxRestorer(tmp_path, attention_backend="bogus")
 
 
 @pytest.mark.parametrize("tq,tk,valid", [(666, 666, 183), (2050, 2050, 7), (313, 1024, None), (55, 131, None)])

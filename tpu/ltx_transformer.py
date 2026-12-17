@@ -16,6 +16,8 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -831,31 +833,90 @@ def _extract_attn_host(
     return out
 
 
-def _stack_host_blocks_to_device(blocks_host: list[Any], strength: float = 0.0) -> Any:
+_MT_COPY_MIN_BYTES = 4 * 1024 * 1024
+_TILE_COLS = 64
+
+_ST_DTYPE_TO_JAX = {
+    "F32": jnp.float32,
+    "F16": jnp.float16,
+    "F64": jnp.float64,
+    "I8": jnp.int8,
+    "U8": jnp.uint8,
+    "I16": jnp.int16,
+    "I32": jnp.int32,
+    "I64": jnp.int64,
+    "BOOL": jnp.bool_,
+    "BF16": jnp.bfloat16,
+}
+
+
+def _copy_2d_maybe_tiled(dst: np.ndarray, src: np.ndarray, col_offset: int = 0) -> None:
+    """Copy a (possibly transposed/strided) 2D weight matrix into a contiguous C-order destination."""
+    if src.ndim == 2 and not src.flags.c_contiguous and src.shape[1] > _TILE_COLS:
+        cols = src.shape[1]
+        for cc in range(0, cols, _TILE_COLS):
+            ce = min(cc + _TILE_COLS, cols)
+            dst[:, col_offset + cc : col_offset + ce] = src[:, cc:ce]
+    elif col_offset or (src.ndim == 2 and dst.shape[1] != src.shape[1]):
+        dst[:, col_offset : col_offset + src.shape[1]] = src
+    else:
+        dst[...] = src
+
+
+def _stack_host_blocks_to_device(
+    blocks_host: list[Any],
+    strength: float = 0.0,
+    _pool: ThreadPoolExecutor | None = None,
+) -> Any:
     """Stack per-layer NumPy leaves on CPU one field at a time and transfer directly to TPU.
 
-    Avoids the 2x HBM peak (~27 GB) caused by placing 48 individual blocks on TPU HBM and
-    then running ``jnp.stack`` on-device.
+    Uses multi-threaded cache-tiled copies for large transposed mmap weights (10x+ faster on
+    multi-vCPU TPU VMs) while keeping peak HBM bounded to one projection at a time (~13.4 GB).
     """
+    own_pool = _pool is None and len(blocks_host) >= 4
+    if own_pool:
+        workers = max(1, min(16, os.cpu_count() or 4, len(blocks_host)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            return _stack_host_blocks_to_device(blocks_host, strength, _pool=pool)
+
     sample = blocks_host[0]
     if isinstance(sample, _FusedWeights):
         rows = sample.pieces[0].shape[0]
         cols = sum(w.shape[1] for w in sample.pieces)
         stacked = np.empty((len(blocks_host), rows, cols), dtype=sample.pieces[0].dtype)
-        for i, group in enumerate(blocks_host):
-            np.concatenate(group.pieces, axis=1, out=stacked[i])
+
+        def _copy_fused(i: int) -> None:
+            dst = stacked[i]
+            col = 0
+            for w in blocks_host[i].pieces:
+                _copy_2d_maybe_tiled(dst, w, col)
+                col += w.shape[1]
+
+        if _pool is not None and stacked.nbytes >= _MT_COPY_MIN_BYTES:
+            list(_pool.map(_copy_fused, range(len(blocks_host))))
+        else:
+            for i in range(len(blocks_host)):
+                _copy_fused(i)
         return raw_to_jax(stacked, sample.st_dtype, sample.target_dtype)
     if isinstance(sample, tuple) and len(sample) == 3 and isinstance(sample[0], np.ndarray):
         st_dtype, target_dtype = sample[1], sample[2]
         # Force a contiguous destination for transposed memory-mapped views.
         stacked_np = np.empty((len(blocks_host), *sample[0].shape), dtype=sample[0].dtype)
-        np.stack([b[0] for b in blocks_host], axis=0, out=stacked_np)
+
+        def _copy_leaf(i: int) -> None:
+            _copy_2d_maybe_tiled(stacked_np[i], blocks_host[i][0])
+
+        if _pool is not None and stacked_np.nbytes >= _MT_COPY_MIN_BYTES:
+            list(_pool.map(_copy_leaf, range(len(blocks_host))))
+        else:
+            for i in range(len(blocks_host)):
+                _copy_leaf(i)
         return raw_to_jax(stacked_np, st_dtype, target_dtype)
     if isinstance(sample, dict):
         result: dict[str, Any] = {}
         for k in list(sample.keys()):
             sub_list = [blk.pop(k) for blk in blocks_host]
-            result[k] = _stack_host_blocks_to_device(sub_list, strength)
+            result[k] = _stack_host_blocks_to_device(sub_list, strength, _pool=_pool)
             del sub_list
         if "lora_A" in result:
             # Bound outstanding work to one projection's scratch space.
@@ -865,6 +926,188 @@ def _stack_host_blocks_to_device(blocks_host: list[Any], strength: float = 0.0) 
             ))
         return result
     raise TypeError(f"Unsupported block leaf type: {type(sample)}")
+
+
+def build_abstract_ltx_params(
+    header: dict[str, dict[str, Any]],
+    meta: dict[str, Any],
+    *,
+    prompt_shape: tuple[int, ...] | None = None,
+    sigmas: tuple[float, ...] = (1.0, 0.725),
+    dtype: jnp.dtype = jnp.bfloat16,
+) -> tuple[LtxTransformerConfig, dict[str, Any]]:
+    """Construct an exact ``jax.ShapeDtypeStruct`` PyTree matching ``load_ltx_transformer_params`` + ``cache_prompt_kv``.
+
+    Allocates zero bytes of host RAM or TPU HBM so XLA compilation can run in parallel
+    while the 13+ GB safetensors weight file is still downloading.
+    """
+    state_meta: dict[str, tuple[tuple[int, ...], str]] = {
+        k.removeprefix(PREFIX): (tuple(int(d) for d in v["shape"]), str(v["dtype"]))
+        for k, v in header.items()
+        if k.startswith(PREFIX)
+    }
+    cfg = LtxTransformerConfig.from_metadata(meta)
+    has_ca_adaln = "transformer_blocks.0.prompt_scale_shift_table" in state_meta
+    has_gated = "transformer_blocks.0.attn1.to_gate_logits.weight" in state_meta
+    has_kf_pos = "keyframes_abs_pos_embedding" in state_meta
+    if (
+        cfg.cross_attention_adaln != has_ca_adaln
+        or cfg.apply_gated_attention != has_gated
+        or cfg.use_keyframes_abs_pos_embedding != has_kf_pos
+    ):
+        cfg = LtxTransformerConfig(
+            **{
+                **cfg.__dict__,
+                "cross_attention_adaln": has_ca_adaln,
+                "apply_gated_attention": has_gated,
+                "use_keyframes_abs_pos_embedding": has_kf_pos,
+            }
+        )
+
+    def _sds(key: str, target_dtype: jnp.dtype | None, *, transpose_2d: bool = False) -> jax.ShapeDtypeStruct:
+        shape, st_dt = state_meta[key]
+        if transpose_2d:
+            shape = (shape[1], shape[0])
+        dt = target_dtype if target_dtype is not None else _ST_DTYPE_TO_JAX[st_dt]
+        return jax.ShapeDtypeStruct(shape, dt)
+
+    def _adaln(prefix: str) -> dict[str, jax.ShapeDtypeStruct]:
+        return {
+            "t_lin1_w": _sds(f"{prefix}.emb.timestep_embedder.linear_1.weight", dtype, transpose_2d=True),
+            "t_lin1_b": _sds(f"{prefix}.emb.timestep_embedder.linear_1.bias", dtype),
+            "t_lin2_w": _sds(f"{prefix}.emb.timestep_embedder.linear_2.weight", dtype, transpose_2d=True),
+            "t_lin2_b": _sds(f"{prefix}.emb.timestep_embedder.linear_2.bias", dtype),
+            "lin_w": _sds(f"{prefix}.linear.weight", dtype, transpose_2d=True),
+            "lin_b": _sds(f"{prefix}.linear.bias", dtype),
+        }
+
+    def _qlinear(name: str) -> dict[str, tuple[tuple[int, ...], str, jnp.dtype]]:
+        w_shape, w_dt = state_meta[f"{name}.weight"]
+        wt_shape = (w_shape[1], w_shape[0])
+        if f"{name}.weight_scale" in state_meta:
+            sc_shape, _ = state_meta[f"{name}.weight_scale"]
+            out: dict[str, tuple[tuple[int, ...], str, jnp.dtype]] = {
+                "weight": (wt_shape, "I8", jnp.int8),
+                "weight_scale": (sc_shape, "F32", jnp.float32),
+            }
+        else:
+            out = {"weight": (wt_shape, w_dt, dtype)}
+        if f"{name}.bias" in state_meta:
+            b_shape, b_dt = state_meta[f"{name}.bias"]
+            out["bias"] = (b_shape, b_dt, dtype)
+        return out
+
+    def _fuse(layers: list[dict[str, tuple[tuple[int, ...], str, jnp.dtype]]]) -> dict[str, tuple[tuple[int, ...], str, jnp.dtype]] | None:
+        has_scale = ["weight_scale" in ly for ly in layers]
+        has_bias = ["bias" in ly for ly in layers]
+        if len(set(has_scale)) != 1 or len(set(has_bias)) != 1:
+            return None
+        w_dts = {ly["weight"][1] for ly in layers}
+        if len(w_dts) != 1:
+            return None
+        fused: dict[str, tuple[tuple[int, ...], str, jnp.dtype]] = {
+            "weight": (
+                (layers[0]["weight"][0][0], sum(ly["weight"][0][1] for ly in layers)),
+                layers[0]["weight"][1],
+                layers[0]["weight"][2],
+            ),
+        }
+        if has_scale[0]:
+            fused["weight_scale"] = ((sum(ly["weight_scale"][0][0] for ly in layers),), "F32", jnp.float32)
+        if has_bias[0]:
+            fused["bias"] = ((sum(ly["bias"][0][0] for ly in layers),), layers[0]["bias"][1], layers[0]["bias"][2])
+        return fused
+
+    def _attn(prefix: str, *, fuse_qkv: bool = False, fuse_kv: bool = False) -> dict[str, Any]:
+        q_l = _qlinear(f"{prefix}.to_q")
+        k_l = _qlinear(f"{prefix}.to_k")
+        v_l = _qlinear(f"{prefix}.to_v")
+        qn_shape, qn_dt = state_meta[f"{prefix}.q_norm.weight"]
+        kn_shape, kn_dt = state_meta[f"{prefix}.k_norm.weight"]
+        out: dict[str, Any] = {
+            "q_norm": (qn_shape, qn_dt, dtype),
+            "k_norm": (kn_shape, kn_dt, dtype),
+            "to_out": _qlinear(f"{prefix}.to_out.0"),
+        }
+        fused = _fuse([q_l, k_l, v_l]) if fuse_qkv else None
+        if fused is not None:
+            out["to_qkv"] = fused
+        else:
+            fused_kv = _fuse([k_l, v_l]) if fuse_kv else None
+            if fused_kv is not None:
+                out["to_q"] = q_l
+                out["to_kv"] = fused_kv
+            else:
+                out["to_q"] = q_l
+                out["to_k"] = k_l
+                out["to_v"] = v_l
+        if f"{prefix}.to_gate_logits.weight" in state_meta:
+            out["to_gate_logits"] = _qlinear(f"{prefix}.to_gate_logits")
+        return out
+
+    def _stack_meta(node: Any) -> Any:
+        if isinstance(node, tuple) and len(node) == 3:
+            shape, _, tgt = node
+            return jax.ShapeDtypeStruct((cfg.num_layers, *shape), tgt)
+        return {k: _stack_meta(v) for k, v in node.items()}
+
+    params: dict[str, Any] = {
+        "patchify_w": _sds("patchify_proj.weight", dtype, transpose_2d=True),
+        "patchify_b": _sds("patchify_proj.bias", dtype),
+        "proj_out_w": _sds("proj_out.weight", dtype, transpose_2d=True),
+        "proj_out_b": _sds("proj_out.bias", dtype),
+        "scale_shift_table": _sds("scale_shift_table", jnp.float32),
+        "adaln_single": _adaln("adaln_single"),
+    }
+    if "prompt_adaln_single.linear.weight" in state_meta:
+        params["prompt_adaln_single"] = _adaln("prompt_adaln_single")
+    if "keyframes_abs_pos_embedding" in state_meta:
+        params["keyframes_abs_pos_embedding"] = _sds("keyframes_abs_pos_embedding", dtype)
+    if "caption_projection.linear_1.weight" in state_meta:
+        params["caption_proj"] = {
+            "lin1_w": _sds("caption_projection.linear_1.weight", dtype, transpose_2d=True),
+            "lin1_b": _sds("caption_projection.linear_1.bias", dtype),
+            "lin2_w": _sds("caption_projection.linear_2.weight", dtype, transpose_2d=True),
+            "lin2_b": _sds("caption_projection.linear_2.bias", dtype),
+        }
+
+    bp = "transformer_blocks.0"
+    blk0: dict[str, Any] = {
+        "attn1": _attn(f"{bp}.attn1", fuse_qkv=True),
+        "attn2": _attn(f"{bp}.attn2", fuse_kv=True),
+        "ff_in": _qlinear(f"{bp}.ff.net.0.proj"),
+        "ff_out": _qlinear(f"{bp}.ff.net.2"),
+        "scale_shift_table": (state_meta[f"{bp}.scale_shift_table"][0], "F32", jnp.float32),
+    }
+    if f"{bp}.prompt_scale_shift_table" in state_meta:
+        blk0["prompt_scale_shift_table"] = (state_meta[f"{bp}.prompt_scale_shift_table"][0], "F32", jnp.float32)
+
+    blocks = _stack_meta(blk0)
+    params["blocks"] = blocks
+
+    # Mirror cache_prompt_kv exactly so XLA compilation cache keys match 1:1.
+    attn2 = blocks["attn2"]
+    if (
+        prompt_shape is not None
+        and "to_kv" in attn2
+        and "caption_proj" not in params
+        and cfg.cross_attention_adaln
+        and "prompt_adaln_single" in params
+    ):
+        kv_size = 2 * len(sigmas) * cfg.num_layers * math.prod(prompt_shape[:2]) * cfg.inner_dim * jnp.dtype(dtype).itemsize
+        to_kv_w = attn2["to_kv"]["weight"]
+        to_kv_bytes = math.prod(to_kv_w.shape) * jnp.dtype(to_kv_w.dtype).itemsize
+        if kv_size <= to_kv_bytes:
+            params.pop("prompt_adaln_single")
+            blocks.pop("prompt_scale_shift_table")
+            attn2.pop("to_kv")
+            attn2.pop("k_norm")
+            kv_shape = (len(sigmas), cfg.num_layers, prompt_shape[0], prompt_shape[1], cfg.inner_dim)
+            params["prompt_kv"] = (
+                jax.ShapeDtypeStruct(kv_shape, dtype),
+                jax.ShapeDtypeStruct(kv_shape, dtype),
+            )
+    return cfg, params
 
 
 def load_ltx_transformer_params(
