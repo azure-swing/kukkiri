@@ -10,7 +10,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from typing import Literal
+
 from tpu.ltx_attention import AttentionBackend, ltx_attention
+
+BenchmarkAttentionBackend = AttentionBackend | Literal["all"]
 
 
 def _check_sample(q, k, v, y):
@@ -29,14 +33,14 @@ def _check_sample(q, k, v, y):
     return float(diff.max())
 
 
-def benchmark_attention(*, frames: int, height: int, width: int, heads: int, runs: int, backend: AttentionBackend):
+def _benchmark_single(*, frames: int, height: int, width: int, heads: int, runs: int, backend: AttentionBackend):
     """Report synchronized timings for both projections, excluding random input generation."""
     if min(frames, height, width, heads, runs) < 1:
         raise ValueError("frames, resolution, heads and runs must be positive")
     if backend == "auto":
         backend = "pallas" if jax.default_backend() == "tpu" else "jax"
-    if backend == "pallas" and jax.default_backend() != "tpu":
-        raise ValueError("--attention pallas requires a TPU")
+    if backend in ("pallas", "flash") and jax.default_backend() != "tpu":
+        raise ValueError(f"--attention {backend} requires a TPU")
     half = (1 + math.ceil((frames - 1) / 8)) * math.ceil(height / 32) * math.ceil(width / 32)
     report = {"backend": backend, "device": jax.devices()[0].device_kind, "heads": heads, "frames": frames}
 
@@ -70,3 +74,45 @@ def benchmark_attention(*, frames: int, height: int, width: int, heads: int, run
         }
         del k, v, compiled
     return report
+
+
+def benchmark_attention(
+    *,
+    frames: int,
+    height: int,
+    width: int,
+    heads: int,
+    runs: int,
+    backend: BenchmarkAttentionBackend,
+):
+    """Benchmark one LTX attention backend or compare all available backends ('all')."""
+    if backend != "all":
+        return _benchmark_single(
+            frames=frames, height=height, width=width, heads=heads, runs=runs, backend=backend,
+        )
+    if min(frames, height, width, heads, runs) < 1:
+        raise ValueError("frames, resolution, heads and runs must be positive")
+    candidates: tuple[AttentionBackend, ...] = (
+        ("pallas", "flash", "jax") if jax.default_backend() == "tpu" else ("jax",)
+    )
+    results: dict[str, dict] = {}
+    for name in candidates:
+        try:
+            results[name] = _benchmark_single(
+                frames=frames, height=height, width=width, heads=heads, runs=runs, backend=name,
+            )
+        except Exception as exc:
+            results[name] = {"error": f"{type(exc).__name__}: {exc}"}
+    summary: dict[str, str] = {}
+    for kind in ("video", "text"):
+        ok = [(k, v[kind]["median_ms"]) for k, v in results.items() if kind in v]
+        if ok:
+            summary[f"fastest_{kind}"] = min(ok, key=lambda item: item[1])[0]
+    return {
+        "device": jax.devices()[0].device_kind,
+        "frames": frames,
+        "resolution": f"{width}x{height}",
+        "heads": heads,
+        "results": results,
+        "summary": summary,
+    }

@@ -10,6 +10,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import logging
 import os
@@ -101,39 +102,55 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
     if ver.startswith("ltx-"):
         from tpu.ltx_restorer import JaxLtxRestorer
 
-        t_load = time.time()
-        ltx = JaxLtxRestorer(wdir, version=ver, quant_mode=args.quant, attention_backend=args.attention, dtype=dtype)
-        load_s = time.time() - t_load
+        modes = ("w8a16", "w8a8") if args.quant == "both" else (args.quant,)
         clip = np.random.randint(0, 255, (args.frames, 512, 512, 3), dtype=np.uint8)
-
-        t_warm = time.time()
-        _ = ltx.restore_canvas(clip)
-        warm_s = time.time() - t_warm
-
-        times = []
-        for _ in range(args.runs):
-            t1 = time.time()
-            _ = ltx.restore_canvas(clip)
-            times.append(time.time() - t1)
-        avg_s = sum(times) / len(times)
         vid_s = args.frames / 30.0
-        print(
-            json.dumps(
-                {
-                    "device": info.summary,
-                    "model": f"kiyo-{ver}",
-                    "quant": args.quant,
-                    "attention": ltx.cfg.attention_backend,
-                    "frames": args.frames,
-                    "load_s": round(load_s, 2),
-                    "first_compile_s": round(warm_s, 2),
-                    "steady_clip_s": round(avg_s, 2),
-                    "sec_per_frame": round(avg_s / args.frames, 4),
-                    "clip_ratio_1_to_x": round(avg_s / vid_s, 2),
-                },
-                indent=2,
+        reports = {}
+        for mode in modes:
+            t_load = time.time()
+            ltx = JaxLtxRestorer(
+                wdir, version=ver, quant_mode=mode, attention_backend=args.attention, dtype=dtype,
             )
-        )
+            load_s = time.time() - t_load
+
+            t_warm = time.time()
+            _ = ltx.restore_canvas(clip)
+            warm_s = time.time() - t_warm
+
+            times = []
+            for _ in range(args.runs):
+                t1 = time.time()
+                _ = ltx.restore_canvas(clip)
+                times.append(time.time() - t1)
+            avg_s = sum(times) / len(times)
+            reports[mode] = {
+                "device": info.summary,
+                "model": f"kiyo-{ver}",
+                "quant": mode,
+                "attention": ltx.cfg.attention_backend,
+                "frames": args.frames,
+                "load_s": round(load_s, 2),
+                "first_compile_s": round(warm_s, 2),
+                "steady_clip_s": round(avg_s, 2),
+                "sec_per_frame": round(avg_s / args.frames, 4),
+                "clip_ratio_1_to_x": round(avg_s / vid_s, 2),
+            }
+            del ltx
+            gc.collect()
+        if len(modes) == 1:
+            print(json.dumps(reports[modes[0]], indent=2))
+        else:
+            s16 = reports["w8a16"]["steady_clip_s"]
+            s8 = reports["w8a8"]["steady_clip_s"]
+            print(
+                json.dumps(
+                    {
+                        "results": reports,
+                        "w8a8_speedup": round(s16 / max(s8, 1e-6), 3),
+                    },
+                    indent=2,
+                )
+            )
     else:
         from tpu.basicvsrpp_jax import JaxVideoRestorer
 
@@ -242,7 +259,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # benchmark
     pa = sub.add_parser("benchmark-attention", help="Check and time LTX kernels without model weights")
-    pa.add_argument("--attention", default="auto", choices=("auto", "pallas", "jax"))
+    pa.add_argument("--attention", default="auto", choices=("auto", "pallas", "flash", "jax", "all"))
     pa.add_argument("--frames", type=int, default=97)
     pa.add_argument("--height", type=int, default=512)
     pa.add_argument("--width", type=int, default=512)
@@ -254,8 +271,8 @@ def build_parser() -> argparse.ArgumentParser:
     pb = sub.add_parser("benchmark", help="Benchmark compiled TPU steady-state throughput")
     pb.add_argument("--model", default="kiyo-ltx-v1.1", choices=MODELS)
     pb.add_argument("--weights", default=None)
-    pb.add_argument("--quant", default="w8a16", choices=("w8a16", "w8a8"))
-    pb.add_argument("--attention", default="auto", choices=("auto", "pallas", "jax"), help="LTX attention backend")
+    pb.add_argument("--quant", default="w8a16", choices=("w8a16", "w8a8", "both"))
+    pb.add_argument("--attention", default="auto", choices=("auto", "pallas", "flash", "jax"), help="LTX attention backend")
     pb.add_argument("--frames", type=int, default=97)
     pb.add_argument("--runs", type=int, default=3)
     pb.add_argument("--xla-cache", default=None)
@@ -268,7 +285,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--model", default="kiyo-ltx-v1.1", choices=MODELS)
     pr.add_argument("--weights", default=None, help="Weights directory")
     pr.add_argument("--quant", default="w8a16", choices=("w8a16", "w8a8"), help="LTX INT8 linear mode on TPU")
-    pr.add_argument("--attention", default="auto", choices=("auto", "pallas", "jax"), help="LTX attention backend")
+    pr.add_argument("--attention", default="auto", choices=("auto", "pallas", "flash", "jax"), help="LTX attention backend")
     pr.add_argument("--detector-backend", default="auto", choices=("auto", "jax", "ort"))
     pr.add_argument("--sensitivity", default="normal", choices=("low", "normal", "high"))
     pr.add_argument("--threshold", type=float, default=None)

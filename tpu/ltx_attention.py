@@ -19,7 +19,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
-AttentionBackend = Literal["auto", "jax", "pallas"]
+AttentionBackend = Literal["auto", "pallas", "flash", "jax"]
 
 
 def _active(keys, valid, split: int):
@@ -195,6 +195,55 @@ def _pallas_attention(q, k, v, valid, split, scale, bq, bk, *, interpret=False, 
     return call(valid.reshape(1), q, k, v)
 
 
+def _flash_segment_ids(b: int, tq_pad: int, tk_pad: int, tk: int, valid, split: int):
+    """Build SegmentIds arrays (q_seg, kv_seg) for TPU flash_attention, or None if unmasked.
+
+    For video self-attention (split > 0), active target and reference tokens both
+    share segment 0 so they attend bidirectionally across both halves while
+    ignoring padded tails in segment 1. For text cross-attention (split == 0),
+    keep all Q rows in segment 0 so discarded tail queries never attend to an
+    empty set.
+    """
+    if split:
+        active = _active(jnp.arange(tk_pad, dtype=jnp.int32), valid, split)
+        seg = jnp.broadcast_to(jnp.where(active, jnp.int32(0), jnp.int32(1))[None, :], (b, tk_pad))
+        return seg, seg
+    if tk_pad == tk:
+        return None
+    q_seg = jnp.zeros((b, tq_pad), dtype=jnp.int32)
+    kv_seg = jnp.broadcast_to(
+        jnp.where(jnp.arange(tk_pad, dtype=jnp.int32) < tk, jnp.int32(0), jnp.int32(1))[None, :],
+        (b, tk_pad),
+    )
+    return q_seg, kv_seg
+
+
+def _flash_attention(q, k, v, valid, split, scale, tk):
+    """Dispatch to JAX's official Pallas TPU flash_attention with SegmentIds masking."""
+    from jax.experimental.pallas.ops.tpu.flash_attention import BlockSizes, SegmentIds, flash_attention
+
+    b, _, tq_pad, _ = q.shape
+    tk_pad = k.shape[2]
+    seg = _flash_segment_ids(b, tq_pad, tk_pad, tk, valid, split)
+    segment_ids = SegmentIds(q=seg[0], kv=seg[1]) if seg is not None else None
+    bq = next((blk for blk in (256, 128) if tq_pad % blk == 0), 128)
+    bk = next((blk for blk in (512, 256, 128) if tk_pad % blk == 0), 128)
+    block_sizes = BlockSizes(block_q=bq, block_k_major=bk, block_k=bk, block_b=1)
+    out = flash_attention(
+        q,
+        k,
+        v,
+        segment_ids=segment_ids,
+        causal=False,
+        sm_scale=scale,
+        block_sizes=block_sizes,
+    ).astype(q.dtype)
+    if split:
+        active = _active(jnp.arange(tq_pad, dtype=jnp.int32), valid, split)
+        out = jnp.where(active[None, None, :, None], out, jnp.zeros((), dtype=out.dtype))
+    return out
+
+
 def ltx_attention(q, k, v, *, valid_tokens=None, backend: AttentionBackend = "auto", interpret=False):
     """Attend over [B,T,H,D]. valid_tokens counts real keys in *each* video half."""
     _, tq, heads, dim = q.shape
@@ -203,19 +252,25 @@ def ltx_attention(q, k, v, *, valid_tokens=None, backend: AttentionBackend = "au
         raise ValueError(f"Incompatible LTX attention shapes {q.shape}, {k.shape}, {v.shape}")
     if valid_tokens is not None and (tq != tk or tk % 2):
         raise ValueError("Video conditioning requires equal target/reference halves")
+    if backend not in ("auto", "jax", "pallas", "flash"):
+        raise ValueError(f"Unknown LTX attention backend {backend!r}")
     split = tk // 2 if valid_tokens is not None else 0
     valid = jnp.asarray(tk if valid_tokens is None else valid_tokens, dtype=jnp.int32)
+    scale = 1.0 / math.sqrt(dim)
+    if backend == "flash":
+        if dim != 128:
+            raise ValueError("LTX TPU flash_attention requires head_dim=128")
+        y = _flash_attention(_pad_heads(q, 128), _pad_heads(k, 128), _pad_heads(v, 128), valid, split, scale, tk)
+        return jnp.swapaxes(y[:, :, :tq], 1, 2)
     use_pallas = backend == "pallas" or (backend == "auto" and jax.default_backend() == "tpu" and dim == 128)
     if use_pallas and dim != 128:
         raise ValueError("LTX TPU kernel requires head_dim=128")
-    if backend not in ("auto", "jax", "pallas"):
-        raise ValueError(f"Unknown LTX attention backend {backend!r}")
     # v6e MXUs are 256x256. A 512-wide KV tile also divides both the
     # 512x512 video sequence and the 1024-token text prompt exactly.
     bq, bk = 256, 512
     if not use_pallas:
         bq, bk = min(bq, tq), min(bk, tk)
-    args = (_pad_heads(q, bq), _pad_heads(k, bk), _pad_heads(v, bk), valid, split, 1.0 / math.sqrt(dim), bq, bk)
+    args = (_pad_heads(q, bq), _pad_heads(k, bk), _pad_heads(v, bk), valid, split, scale, bq, bk)
     if use_pallas:
         y = _pallas_attention(*args, interpret=interpret, mask_tail=bool(split or tk % bk))
     else:

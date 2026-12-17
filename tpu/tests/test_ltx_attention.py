@@ -7,7 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from tpu.ltx_attention import ltx_attention
+from tpu.ltx_attention import _flash_segment_ids, ltx_attention
 from tpu.ltx_restorer import JaxLtxRestorer
 from tpu.ltx_transformer import LtxTransformerConfig, _feed_forward, apply_rope
 
@@ -115,3 +115,92 @@ def test_only_auto_retries_pallas_lowering_errors(monkeypatch):
     model._denoise_jit = unrelated
     with pytest.raises(RuntimeError, match="bad weights"):
         model._denoise(None, None, None, 1)
+
+
+def test_auto_attention_tpu_fallback_chain_pallas_flash_jax(monkeypatch):
+    model = object.__new__(JaxLtxRestorer)
+    model.cfg = LtxTransformerConfig(attention_backend="pallas")
+    model._rng_key = model.context = model.tr_params = None
+    model._auto_attention = True
+    monkeypatch.setattr(jax, "default_backend", lambda: "tpu")
+
+    tried = []
+
+    def fail_pallas(*args, **kwargs):
+        tried.append(model.cfg.attention_backend)
+        raise ValueError("Cannot lower pallas_call on platform tpu")
+
+    def switch(backend):
+        model.cfg = LtxTransformerConfig(attention_backend=backend)
+        if backend == "flash":
+            def fail_flash(*args, **kwargs):
+                tried.append("flash")
+                raise ModuleNotFoundError("No module named 'jax.experimental.pallas.ops.tpu.flash_attention'")
+            model._denoise_jit = fail_flash
+        else:
+            model._denoise_jit = lambda *args, **kwargs: (backend, kwargs["valid_tokens"])
+
+    model._denoise_jit = fail_pallas
+    monkeypatch.setattr(model, "_set_attention_backend", switch)
+    assert model._denoise(None, None, None, 5) == ("jax", 5)
+    assert tried == ["pallas", "flash"]
+
+
+@pytest.mark.parametrize("tq,tk,valid", [(666, 666, 183), (2050, 2050, 7), (313, 1024, None), (55, 131, None)])
+def test_flash_segment_ids_and_dense_parity(monkeypatch, tq, tk, valid):
+    """Verify official TPU flash_attention wrapper pads to 128 and matches dense attention via SegmentIds."""
+    import sys
+    import types
+    from dataclasses import dataclass
+
+    @dataclass
+    class _FakeBlockSizes:
+        block_q: int
+        block_k_major: int
+        block_k: int
+        block_b: int
+
+    @dataclass
+    class _FakeSegmentIds:
+        q: jax.Array
+        kv: jax.Array
+
+    def _fake_flash_attention(q, k, v, *, segment_ids=None, causal=False, sm_scale=1.0, block_sizes=None):
+        assert q.shape[2] % 128 == 0 and k.shape[2] % 128 == 0
+        assert not causal and block_sizes is not None
+        scores = jnp.einsum("bhtd,bhsd->bhts", q.astype(jnp.float32), k.astype(jnp.float32)) * sm_scale
+        if segment_ids is not None:
+            mask = segment_ids.q[:, None, :, None] == segment_ids.kv[:, None, None, :]
+            scores = jnp.where(mask, scores, -1e9)
+        probs = jax.nn.softmax(scores, axis=-1)
+        return jnp.einsum("bhts,bhsd->bhtd", probs, v.astype(jnp.float32)).astype(q.dtype)
+
+    fake_mod = types.SimpleNamespace(
+        BlockSizes=_FakeBlockSizes,
+        SegmentIds=_FakeSegmentIds,
+        flash_attention=_fake_flash_attention,
+    )
+    monkeypatch.setitem(sys.modules, "jax.experimental.pallas.ops.tpu.flash_attention", fake_mod)
+
+    rng = np.random.default_rng(23)
+    q, k, v = [jnp.asarray(rng.standard_normal((1, n, 2, 128)), jnp.bfloat16) for n in (tq, tk, tk)]
+    rows = np.arange(tq) if valid is None else np.flatnonzero(np.arange(tq) % (tk // 2) < valid)
+    cols = np.arange(tk) if valid is None else rows
+    if valid is not None:
+        pad = np.arange(tk) % (tk // 2) >= valid
+        k = k.at[:, pad].set(500)
+        v = v.at[:, pad].set(500)
+    q32, k32, v32 = [x.astype(jnp.float32) for x in (q[:, rows], k[:, cols], v[:, cols])]
+    ref = jnp.einsum("bhts,bshd->bthd", jax.nn.softmax(jnp.einsum("bthd,bshd->bhts", q32, k32) / np.sqrt(128.0), -1), v32)
+
+    out = ltx_attention(q, k, v, valid_tokens=valid, backend="flash")
+    assert out.shape == q.shape and out.dtype == q.dtype
+    assert bool(jnp.all(jnp.isfinite(out)))
+    np.testing.assert_allclose(out[:, rows].astype(jnp.float32), ref, atol=0.008, rtol=0.01)
+    if valid is not None:
+        np.testing.assert_array_equal(ltx_attention(q, k, v, valid_tokens=0, backend="flash"), 0)
+    else:
+        tq_pad = tq + (-tq) % 128
+        tk_pad = tk + (-tk) % 128
+        seg = _flash_segment_ids(1, tq_pad, tk_pad, tk, jnp.int32(tk), 0)
+        assert (seg is None) == (tk_pad == tk)

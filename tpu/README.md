@@ -8,7 +8,7 @@ All TPU code is isolated inside this `tpu/` directory so upstream `kukkiri/` fil
 
 ## LTX inference on v6e
 
-The default `--attention auto` uses a forward-only JAX/Pallas TPU kernel for the 128-wide LTX heads. It retries with tiled JAX if the Pallas compiler is unavailable. Explicit `--attention pallas` reports compilation failures directly. Use `--attention jax` to select the portable implementation on the current JAX device. Both paths are in [ltx_attention.py](ltx_attention.py) and require no external FlashAttention package.
+The default `--attention auto` uses a forward-only JAX/Pallas TPU kernel for the 128-wide LTX heads, and on TPU falls back through JAX's built-in `flash_attention` (`--attention flash`, using `SegmentIds` to isolate padded tokens on both halves) before tiled JAX (`--attention jax`). Explicit `--attention pallas` or `--attention flash` reports compilation failures directly. All three paths live in [ltx_attention.py](ltx_attention.py).
 
 - At 512×512, 97 frames produce 13 latent frames and 3,328 spatial-temporal tokens per half. Each of the 32 heads sees a combined sequence of 6,656 target and reference tokens. The same kernel handles 1,024 text keys per head.
 - Attention processes 256 queries and 512 keys per tile with FP32 running maxima, denominators and accumulators. The TPU grid parallelizes by batch, head and query tile and streams the key/value tiles through VMEM. Both backends preserve full noncausal attention. Storage for scores stays bounded per tile. Arithmetic still grows quadratically with video sequence length.
@@ -24,9 +24,8 @@ The default `--attention auto` uses a forward-only JAX/Pallas TPU kernel for the
 Run these commands on the target device from the repository root. The benchmark warms each executable, synchronizes every timed call, and compares sampled rows with an independent FP32 calculation over all keys. It reports compiler temporary bytes when the backend provides them. Those bytes exclude the rest of the model and allocator overhead.
 
 ```bash
-python -m tpu benchmark-attention --attention pallas --frames 97 --runs 5
-python -m tpu benchmark-attention --attention jax --frames 97 --runs 5
-python -m tpu benchmark-attention --attention pallas --width 1920 --height 1080 --frames 97 --runs 3
+python -m tpu benchmark-attention --attention all --frames 97 --runs 5
+python -m tpu benchmark-attention --attention all --width 1920 --height 1080 --frames 97 --runs 3
 ```
 
 The last command uses the padded 1920×1088 token grid. For a quick CPU check use `--attention jax --heads 1 --frames 9`. The CPU tests exercise Pallas in interpret mode. Release-weight smoke tests are separate. TPU throughput and peak HBM depend on the device, runtime and video dimensions. Use the model benchmark below to measure the full restoration call. Large full-frame clips may require a smaller tile or resolution.
@@ -45,8 +44,8 @@ python -m tpu check --model kiyo-ltx-v1.1
 # 3. Download weights (supports HF_ENDPOINT=https://hf-mirror.com)
 python -m tpu download-weights ./weights/ltx-v1.1 --model kiyo-ltx-v1.1
 
-# 4. Benchmark compiled steady-state throughput on your TPU
-python -m tpu benchmark --model kiyo-ltx-v1.1 --weights ./weights/ltx-v1.1 --quant w8a16 --frames 97
+# 4. Benchmark compiled steady-state throughput on your TPU (use --quant both to compare w8a16 vs w8a8)
+python -m tpu benchmark --model kiyo-ltx-v1.1 --weights ./weights/ltx-v1.1 --quant both --frames 97
 
 # 5. Restore a 15-second test section first
 python -m tpu restore input.mp4 -o test_out.mp4 \

@@ -255,21 +255,35 @@ class JaxLtxRestorer:
 
     def _denoise(self, ref, lead, strength, valid_tokens):
         args = (ref, lead, strength, self._rng_key, self.context, self.tr_params)
-        try:
-            return self._denoise_jit(*args, valid_tokens=valid_tokens)
-        except Exception as error:
-            # Pallas can fail at lowering, after tracing the attention function.
-            # Retry once with the streaming JAX loop only for compiler errors.
-            if not self._auto_attention or self.cfg.attention_backend != "pallas":
-                raise
-            detail = f"{type(error).__module__} {error}".lower()
-            if not any(tag in detail for tag in ("pallas", "mosaic", "prefetchscalargridspec", "compilerparams")):
-                raise
-            if any(tag in detail for tag in ("resource_exhausted", "out of memory", "hbm allocation")):
-                raise
-            logger.warning("TPU attention kernel unavailable, switching to tiled JAX: %s", error)
-            self._set_attention_backend("jax")
-            return self._denoise_jit(*args, valid_tokens=valid_tokens)
+        while True:
+            try:
+                return self._denoise_jit(*args, valid_tokens=valid_tokens)
+            except Exception as error:
+                # Pallas/FlashAttention can fail at lowering, after tracing the attention function.
+                # Retry on the next fallback backend only for compiler/availability errors.
+                cur = self.cfg.attention_backend
+                if not self._auto_attention or cur not in ("pallas", "flash"):
+                    raise
+                detail = f"{type(error).__module__} {error}".lower()
+                if any(tag in detail for tag in ("resource_exhausted", "out of memory", "hbm allocation")):
+                    raise
+                if not any(
+                    tag in detail
+                    for tag in (
+                        "pallas",
+                        "mosaic",
+                        "prefetchscalargridspec",
+                        "compilerparams",
+                        "flash_attention",
+                        "no module named",
+                    )
+                ):
+                    raise
+                nxt: AttentionBackend = (
+                    "flash" if (cur == "pallas" and jax.default_backend() == "tpu") else "jax"
+                )
+                logger.warning("TPU %s attention unavailable, switching to %s: %s", cur, nxt, error)
+                self._set_attention_backend(nxt)
 
     def warm(self, n_frames: int = CLIP) -> None:
         """Pre-compile the primary clip bucket (unified graph + lead VAE encoder)."""
