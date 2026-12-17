@@ -362,6 +362,10 @@ def _cmd_restore(args: argparse.Namespace) -> int:
         duration_s=args.duration,
         ffmpeg=args.ffmpeg,
         vae_tile_frames=args.vae_tile_frames,
+        smart_remux=args.smart_remux,
+        scan_workers=args.scan_workers,
+        scan_window_s=args.scan_window_s,
+        lookahead_windows=args.lookahead_windows,
     )
 
     def _on_progress(ev: TpuProgressEvent) -> None:
@@ -461,6 +465,30 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--vae-tile-frames", type=int, default=0, help="Enable temporal VAE tiling above N frames (0=off)")
     pr.add_argument("--xla-cache", default=None, help="Persistent XLA compilation cache directory")
     pr.add_argument("--no-warm", action="store_true", help="Skip upfront XLA warmup before decoding")
+    pr.add_argument(
+        "--smart-remux",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Pass-1 384x384 fast scan + lossless GOP stream-copy for clean segments (default: on)",
+    )
+    pr.add_argument(
+        "--scan-workers",
+        type=int,
+        default=0,
+        help="Burst FFmpeg 384x384 decoders for initial lookahead window (0=auto, 2-3)",
+    )
+    pr.add_argument(
+        "--scan-window-s",
+        type=float,
+        default=120.0,
+        help="Lookahead scan window duration in seconds (default: 120s)",
+    )
+    pr.add_argument(
+        "--lookahead-windows",
+        type=int,
+        default=2,
+        help="Pause background S1 scan once this many windows are queued ahead of S2/S3 (default: 2)",
+    )
     pr.add_argument("--ffmpeg", default="ffmpeg")
     pr.set_defaults(func=_cmd_restore)
     return p
