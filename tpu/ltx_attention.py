@@ -257,12 +257,13 @@ def ltx_attention(q, k, v, *, valid_tokens=None, backend: AttentionBackend = "au
     split = tk // 2 if valid_tokens is not None else 0
     valid = jnp.asarray(tk if valid_tokens is None else valid_tokens, dtype=jnp.int32)
     scale = 1.0 / math.sqrt(dim)
-    if backend == "flash":
+    use_flash = backend == "flash" or (backend == "auto" and jax.default_backend() == "tpu" and dim == 128)
+    if use_flash:
         if dim != 128:
             raise ValueError("LTX TPU flash_attention requires head_dim=128")
         y = _flash_attention(_pad_heads(q, 128), _pad_heads(k, 128), _pad_heads(v, 128), valid, split, scale, tk)
         return jnp.swapaxes(y[:, :, :tq], 1, 2)
-    use_pallas = backend == "pallas" or (backend == "auto" and jax.default_backend() == "tpu" and dim == 128)
+    use_pallas = backend == "pallas"
     if use_pallas and dim != 128:
         raise ValueError("LTX TPU kernel requires head_dim=128")
     # v6e MXUs are 256x256. A 512-wide KV tile also divides both the

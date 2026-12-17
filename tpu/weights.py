@@ -7,11 +7,20 @@ native BF16 support (via uint16 bitcast) and zero PyTorch dependency.
 
 from __future__ import annotations
 
+import hashlib
+import http.client
 import json
 import logging
+import os
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import jax
 import jax.numpy as jnp
@@ -238,6 +247,320 @@ def merge_lora_into_state_numpy(
     return done
 
 
+_PARALLEL_MIN_BYTES = 64 * 1024 * 1024
+_DOWNLOAD_RETRIES = 8
+_READ_TIMEOUT_S = 60
+
+
+def _hf_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Build HTTP headers for Hugging Face downloads, adding optional HF_TOKEN if set."""
+    headers: dict[str, str] = {}
+    token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    if token and token.strip():
+        headers["Authorization"] = f"Bearer {token.strip()}"
+    if extra:
+        headers.update(extra)
+    return headers
+
+
+def fetch_remote_safetensors_header(
+    url: str,
+    *,
+    timeout: float = 30.0,
+    initial_bytes: int = 262_144,
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    """Fetch only the JSON header (~100-200 KB) of a remote safetensors file via HTTP Range."""
+    end = max(initial_bytes - 1, 7)
+    req = urllib.request.Request(url, headers=_hf_headers({"Range": f"bytes=0-{end}"}))
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        buf = r.read(initial_bytes)
+    if len(buf) < 8:
+        raise RuntimeError(f"Short safetensors header read ({len(buf)} bytes) from {url}")
+    header_len = int.from_bytes(buf[:8], "little")
+    need = 8 + header_len
+    if len(buf) < need:
+        req2 = urllib.request.Request(url, headers=_hf_headers({"Range": f"bytes={len(buf)}-{need - 1}"}))
+        with urllib.request.urlopen(req2, timeout=timeout) as r2:
+            buf += r2.read(need - len(buf))
+    if len(buf) < need:
+        raise RuntimeError(f"Truncated safetensors header ({len(buf)} < {need} bytes) from {url}")
+    header = json.loads(buf[8:need].decode("utf-8"))
+    meta = header.pop("__metadata__", None) or {}
+    return header, meta
+
+
+def _supports_http_range(url: str, timeout: float = 20.0) -> bool:
+    req = urllib.request.Request(url, headers=_hf_headers({"Range": "bytes=0-0"}))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status == 206
+    except OSError:
+        return False
+
+
+def _download_single_stream(
+    url: str,
+    part: Path,
+    size: int,
+    *,
+    retries: int = _DOWNLOAD_RETRIES,
+    wait_s: float = 3.0,
+    log=print,
+) -> tuple[str, int]:
+    h, got = hashlib.sha256(), 0
+    if part.exists() and part.stat().st_size <= size:
+        with open(part, "rb") as f:
+            for block in iter(lambda: f.read(1 << 24), b""):
+                h.update(block)
+                got += len(block)
+    else:
+        part.unlink(missing_ok=True)
+    failures = 0
+    while got < size:
+        extra = {"Range": f"bytes={got}-"} if got else None
+        req = urllib.request.Request(url, headers=_hf_headers(extra))
+        try:
+            with urllib.request.urlopen(req, timeout=_READ_TIMEOUT_S) as r:
+                if got and r.status != 206:
+                    h, got = hashlib.sha256(), 0
+                with open(part, "ab" if got else "wb") as f:
+                    for block in iter(lambda: r.read(1 << 20), b""):
+                        f.write(block)
+                        h.update(block)
+                        got += len(block)
+                        failures = 0
+            if got < size:
+                raise ConnectionError("the connection closed early")
+        except (OSError, urllib.error.URLError, ConnectionError, http.client.HTTPException) as e:
+            if isinstance(e, urllib.error.HTTPError) and 400 <= e.code < 500 and e.code not in (408, 429):
+                raise RuntimeError(f"download refused for {url.rsplit('/', 1)[-1]} (HTTP {e.code})") from e
+            failures += 1
+            if failures > retries:
+                raise RuntimeError(f"download stopped at {got / 1e9:.2f}/{size / 1e9:.2f} GB ({e})") from e
+            log(f"retrying {part.name} at {got / 1e6:.0f}/{size / 1e6:.0f} MB ({e})...")
+            time.sleep(wait_s)
+    return h.hexdigest(), got
+
+
+def _download_range_parallel(
+    url: str,
+    part: Path,
+    size: int,
+    *,
+    chunks: int = 8,
+    retries: int = _DOWNLOAD_RETRIES,
+    wait_s: float = 3.0,
+    log=print,
+    progress_cb: Callable[[int], None] | None = None,
+) -> tuple[str, int]:
+    """Download a large file via concurrent HTTP Range streams, then verify SHA-256."""
+    part.parent.mkdir(parents=True, exist_ok=True)
+    with open(part, "wb") as f:
+        f.truncate(size)
+
+    chunk_size = (size + chunks - 1) // chunks
+    ranges = [
+        (i * chunk_size, min(size, (i + 1) * chunk_size) - 1)
+        for i in range(chunks)
+        if i * chunk_size < size
+    ]
+
+    def _fetch_chunk(start: int, end: int) -> int:
+        pos = start
+        failures = 0
+        expected = end - start + 1
+        with open(part, "r+b") as f:
+            while pos <= end:
+                req = urllib.request.Request(url, headers=_hf_headers({"Range": f"bytes={pos}-{end}"}))
+                try:
+                    with urllib.request.urlopen(req, timeout=_READ_TIMEOUT_S) as r:
+                        if r.status != 206:
+                            raise ConnectionError(f"expected HTTP 206 for Range request, got {r.status}")
+                        f.seek(pos)
+                        for block in iter(lambda: r.read(1 << 20), b""):
+                            remain = end - pos + 1
+                            if len(block) > remain:
+                                block = block[:remain]
+                            f.write(block)
+                            pos += len(block)
+                            if progress_cb is not None:
+                                progress_cb(len(block))
+                            failures = 0
+                            if pos > end:
+                                break
+                    if pos <= end:
+                        raise ConnectionError("chunk connection closed early")
+                except (OSError, urllib.error.URLError, ConnectionError, http.client.HTTPException) as e:
+                    if isinstance(e, urllib.error.HTTPError) and 400 <= e.code < 500 and e.code not in (408, 429):
+                        raise RuntimeError(f"download refused for {url.rsplit('/', 1)[-1]} (HTTP {e.code})") from e
+                    failures += 1
+                    if failures > retries:
+                        raise RuntimeError(f"chunk {start}-{end} failed after {retries} retries: {e}") from e
+                    time.sleep(wait_s)
+        return expected
+
+    with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
+        futs = [pool.submit(_fetch_chunk, s, e) for s, e in ranges]
+        total = sum(f.result() for f in futs)
+
+    h = hashlib.sha256()
+    with open(part, "rb") as f:
+        for block in iter(lambda: f.read(1 << 24), b""):
+            h.update(block)
+    return h.hexdigest(), total
+
+
+def download_weights_fast(
+    dest: Path,
+    version: str = kweights.VERSION,
+    *,
+    base_url: str | None = None,
+    repair: bool = False,
+    ltx_only: bool = False,
+    log=print,
+    max_file_workers: int = 4,
+    range_chunks: int = 8,
+    on_file_ready: Callable[[str, Path], None] | None = None,
+    on_transformer_header: Callable[[dict[str, dict[str, Any]], dict[str, Any]], None] | None = None,
+) -> Path:
+    """Parallel Hugging Face weight downloader matching ``kukkiri.weights`` layout and SHA-256 checks.
+
+    - Supports optional ``HF_TOKEN`` / ``HUGGING_FACE_HUB_TOKEN`` (not required for public repos).
+    - Downloads small metadata/ONNX/prompt files concurrently alongside multi-stream HTTP Range
+      transfers for large safetensors files (>= 64 MB).
+    - Invokes ``on_transformer_header(header, meta)`` as soon as the ~150 KB safetensors header
+      is fetched and ``on_file_ready(key, path)`` as each file lands on disk, allowing XLA
+      precompilation to overlap with the network download.
+    """
+    version = kweights.version_of(version)
+    base = (base_url or f"{kweights._base()}/{version}").rstrip("/")
+    dest = Path(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    kweights.adopt(dest, version, log)
+    kweights._stamp_release_onnx(dest, version)
+
+    table = kweights.files(version)
+    root = base[: -len(version) - 1] if base.endswith(f"/{version}") else None
+    remote = {Path(p).name: p for p in kweights.PUBLISHED.get(version, {}).values()} if root else {}
+    keys = dict(zip(table, kweights.RELEASES[version][1]))
+
+    def _file_url(name: str) -> str:
+        return f"{root}/{remote[name]}" if name in remote else f"{base}/{name}"
+
+    if ltx_only and kweights.is_ltx(version):
+        allowed_keys = {"transformer.safetensors", "vae.safetensors", "prompt.safetensors", "lora.safetensors"}
+    else:
+        allowed_keys = set(kweights.RELEASES[version][1].keys())
+
+    if repair:
+        bad = set(kweights.verify(dest, version))
+        todo = [n for n in table if n in bad and keys[n] in allowed_keys]
+    else:
+        todo = [
+            n
+            for n, (local, _, _) in table.items()
+            if keys[n] in allowed_keys
+            and not kweights.place(dest, version, local).is_file()
+            and (kweights.NEEDS_ONNX or not local.endswith(".onnx"))
+        ]
+
+    # Notify caller immediately for any files already on disk (useful for overlapped XLA precompile)
+    if on_file_ready is not None:
+        for name, (local, _, _) in table.items():
+            if keys[name] not in allowed_keys or name in todo:
+                continue
+            existing = kweights.place(dest, version, local)
+            if existing.is_file():
+                on_file_ready(keys[name], existing)
+
+    if on_transformer_header is not None and "transformer.safetensors" in allowed_keys:
+        tr_name = next((n for n in table if keys[n] == "transformer.safetensors"), None)
+        if tr_name is not None:
+            tr_target = kweights.place(dest, version, table[tr_name][0])
+            try:
+                if tr_target.is_file():
+                    hdr, meta, _ = read_safetensors_header(tr_target)
+                else:
+                    hdr, meta = fetch_remote_safetensors_header(_file_url(tr_name))
+                on_transformer_header(hdr, meta)
+            except Exception as e:
+                logger.warning("TPU precompile: could not fetch transformer header early: %s", e)
+
+    if not todo:
+        log(f"weights kiyo-{version} ready in {dest}")
+        return dest
+
+    total_bytes = sum(table[n][1] for n in todo)
+    log(
+        f"downloading {len(todo)} file(s) ({total_bytes / 1e9:.2f} GB) into {dest} "
+        f"(parallel={max_file_workers}, range_chunks={range_chunks})"
+    )
+
+    progress_lock = threading.Lock()
+    done_bytes = 0
+    last_report = [0.0]
+    t_start = time.time()
+
+    def _add_progress(n_bytes: int) -> None:
+        nonlocal done_bytes
+        with progress_lock:
+            done_bytes += n_bytes
+            now = time.time()
+            if now - last_report[0] >= 2.0 or done_bytes >= total_bytes:
+                last_report[0] = now
+                elapsed = max(now - t_start, 1e-3)
+                mbps = done_bytes / elapsed / 1e6
+                pct = 100.0 * min(done_bytes, total_bytes) / max(total_bytes, 1)
+                print(
+                    f"\rdownload: {pct:5.1f}% ({done_bytes / 1e9:.2f}/{total_bytes / 1e9:.2f} GB, {mbps:.1f} MB/s)",
+                    end="",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+    def _download_one(name: str) -> None:
+        local, size, sha = table[name]
+        target = kweights.place(dest, version, local)
+        part = target.with_name(f"{target.name}.part")
+        part.parent.mkdir(parents=True, exist_ok=True)
+        url = _file_url(name)
+        use_parallel = size >= _PARALLEL_MIN_BYTES and range_chunks > 1 and _supports_http_range(url)
+        if use_parallel:
+            digest, got = _download_range_parallel(
+                url, part, size, chunks=range_chunks, log=log, progress_cb=_add_progress,
+            )
+        else:
+            digest, got = _download_single_stream(url, part, size, log=log)
+            _add_progress(got)
+        if got != size or digest != sha:
+            part.unlink(missing_ok=True)
+            raise RuntimeError(f"{name}: download mismatch (size {got}/{size}, sha256 {digest})")
+        part.replace(target)
+        if on_file_ready is not None:
+            on_file_ready(keys[name], target)
+
+    # Launch small/medium files first (prompt, ONNX, VAE) alongside the huge transformer so
+    # precompilation gets ONNX + VAE within seconds while transformer saturates bandwidth.
+    ordered = sorted(todo, key=lambda n: table[n][1])
+    big = [n for n in ordered if table[n][1] >= 1024 * 1024 * 1024]
+    small = [n for n in ordered if n not in big]
+    # Submit the biggest file immediately alongside small files so the 13+ GB transfer starts at t=0.
+    schedule = ([big[-1]] if big else []) + small + big[:-1]
+
+    with ThreadPoolExecutor(max_workers=max(1, min(max_file_workers, len(schedule)))) as pool:
+        futs = {pool.submit(_download_one, name): name for name in schedule}
+        for fut in as_completed(futs):
+            fut.result()
+
+    print(file=sys.stderr)
+    elapsed = time.time() - t_start
+    log(f"weights kiyo-{version} ready in {dest} ({total_bytes / 1e9:.2f} GB in {elapsed:.1f}s)")
+    return dest
+
+
+_ORIG_KWEIGHTS_DOWNLOAD = kweights.download
+
+
 def ensure_weights(
     weights_dir: Path | None,
     model: str = "kiyo-ltx-v1.1",
@@ -247,7 +570,7 @@ def ensure_weights(
     strength: float = 1.0,
     log=print,
 ) -> tuple[Path, str]:
-    """Ensure model weights exist on disk (downloading via kukkiri.weights if needed)."""
+    """Ensure model weights exist on disk (using fast parallel download when not monkeypatched)."""
     version = kweights.version_of(model)
     dest = Path(weights_dir) if weights_dir else kweights.default_dir(version)
     if download_missing:
@@ -262,7 +585,10 @@ def ensure_weights(
         else:
             missing = bool(kweights.missing(dest, version))
         if missing:
-            kweights.download(dest, version=version, log=log)
+            if kweights.download is _ORIG_KWEIGHTS_DOWNLOAD:
+                download_weights_fast(dest, version=version, ltx_only=ltx_only, log=log)
+            else:
+                kweights.download(dest, version=version, log=log)
         if extra and version in kweights.LORAS:
             kweights.fetch_lora(dest, version, log=log)
     return dest, version

@@ -170,3 +170,206 @@ def test_weight_free_attention_benchmark():
     assert result["video"]["key_tokens"] == 2 * 4 * 2 * 3
     assert result["text"]["key_tokens"] == 1024
     assert result["video"]["sample_max_abs_error"] < 0.02
+
+
+def test_multithreaded_tiled_stack_matches_reference(monkeypatch):
+    from tpu import ltx_transformer as tr
+
+    monkeypatch.setattr(tr, "_MT_COPY_MIN_BYTES", 1)
+    rng = np.random.default_rng(123)
+    # 6 layers with >64 columns so the 64-col cache tiling path runs on every piece.
+    layers_fused = []
+    layers_single = []
+    expected_fused = []
+    expected_single = []
+    for _ in range(6):
+        q = rng.integers(-127, 128, (96, 80), dtype=np.int8)
+        k = rng.integers(-127, 128, (96, 80), dtype=np.int8)
+        v = rng.integers(-127, 128, (96, 80), dtype=np.int8)
+        state = {
+            "q.weight": (q, "I8"),
+            "q.weight_scale": (np.ones(96, np.float32), "F32"),
+            "k.weight": (k, "I8"),
+            "k.weight_scale": (np.ones(96, np.float32), "F32"),
+            "v.weight": (v, "I8"),
+            "v.weight_scale": (np.ones(96, np.float32), "F32"),
+            "s.weight": (q, "I8"),
+            "s.weight_scale": (np.ones(96, np.float32), "F32"),
+        }
+        ql = _extract_qlinear_host(state, "q", jnp.bfloat16)
+        kl = _extract_qlinear_host(state, "k", jnp.bfloat16)
+        vl = _extract_qlinear_host(state, "v", jnp.bfloat16)
+        layers_fused.append(_fuse_qlinears_host([ql, kl, vl]))
+        layers_single.append(_extract_qlinear_host(state, "s", jnp.bfloat16))
+        expected_fused.append(np.concatenate([q.T, k.T, v.T], axis=1))
+        expected_single.append(q.T)
+
+    stacked_fused = _stack_host_blocks_to_device(layers_fused)
+    stacked_single = _stack_host_blocks_to_device(layers_single)
+    np.testing.assert_array_equal(stacked_fused["weight"], np.stack(expected_fused, axis=0))
+    np.testing.assert_array_equal(stacked_single["weight"], np.stack(expected_single, axis=0))
+
+
+def test_abstract_ltx_params_matches_loaded_params_and_precompiles(tmp_path):
+    from tpu.ltx_restorer import SIGMAS, precompile_ltx_denoise
+    from tpu.ltx_transformer import (
+        PREFIX,
+        build_abstract_ltx_params,
+        cache_prompt_kv,
+        load_ltx_transformer_params,
+    )
+    from tpu.weights import read_safetensors_header
+
+    num_layers, heads, head_dim, in_ch, ctx_dim, ctx_len = 2, 2, 16, 4, 32, 8
+    inner = heads * head_dim
+    ff_dim = inner * 2
+    rng = np.random.default_rng(7)
+    arrays: dict[str, np.ndarray] = {}
+
+    def add_fp(name, shape, dtype=np.float32):
+        arrays[PREFIX + name] = rng.normal(0, 0.02, shape).astype(dtype)
+
+    def add_q(name, out_d, in_d, bias=True):
+        arrays[PREFIX + name + ".weight"] = rng.integers(-60, 60, (out_d, in_d), dtype=np.int8)
+        arrays[PREFIX + name + ".weight_scale"] = np.full((out_d,), 0.01, dtype=np.float32)
+        if bias:
+            arrays[PREFIX + name + ".bias"] = np.zeros((out_d,), dtype=np.float32)
+
+    add_fp("patchify_proj.weight", (inner, in_ch))
+    add_fp("patchify_proj.bias", (inner,))
+    add_fp("proj_out.weight", (in_ch, inner))
+    add_fp("proj_out.bias", (in_ch,))
+    add_fp("scale_shift_table", (2, inner))
+    add_fp("keyframes_abs_pos_embedding", (1, 1, inner))
+    for pfx, mult in (("adaln_single", 9), ("prompt_adaln_single", 2)):
+        add_fp(f"{pfx}.emb.timestep_embedder.linear_1.weight", (inner, 256))
+        add_fp(f"{pfx}.emb.timestep_embedder.linear_1.bias", (inner,))
+        add_fp(f"{pfx}.emb.timestep_embedder.linear_2.weight", (inner, inner))
+        add_fp(f"{pfx}.emb.timestep_embedder.linear_2.bias", (inner,))
+        add_fp(f"{pfx}.linear.weight", (mult * inner, inner))
+        add_fp(f"{pfx}.linear.bias", (mult * inner,))
+
+    for i in range(num_layers):
+        bp = f"transformer_blocks.{i}"
+        add_fp(f"{bp}.scale_shift_table", (9, inner))
+        add_fp(f"{bp}.prompt_scale_shift_table", (2, inner))
+        for attn_name, kv_in in (("attn1", inner), ("attn2", ctx_dim)):
+            ap = f"{bp}.{attn_name}"
+            add_q(f"{ap}.to_q", inner, inner)
+            add_q(f"{ap}.to_k", inner, kv_in)
+            add_q(f"{ap}.to_v", inner, kv_in)
+            add_q(f"{ap}.to_out.0", inner, inner)
+            add_q(f"{ap}.to_gate_logits", heads, inner)
+            add_fp(f"{ap}.q_norm.weight", (inner,))
+            add_fp(f"{ap}.k_norm.weight", (inner,))
+        add_q(f"{bp}.ff.net.0.proj", ff_dim, inner, bias=False)
+        add_q(f"{bp}.ff.net.2", inner, ff_dim, bias=False)
+
+    tr_cfg = {
+        "transformer": {
+            "num_attention_heads": heads,
+            "attention_head_dim": head_dim,
+            "in_channels": in_ch,
+            "out_channels": in_ch,
+            "num_layers": num_layers,
+            "cross_attention_dim": ctx_dim,
+            "apply_gated_attention": True,
+            "cross_attention_adaln": True,
+            "use_keyframes_abs_pos_embedding": True,
+            "ff_bias": False,
+            "rope_type": "split",
+        }
+    }
+    tr_path = tmp_path / "ltx-transformer.safetensors"
+    save_file(arrays, str(tr_path), metadata={"config": json.dumps(tr_cfg)})
+
+    dtype = jnp.float32
+    context = jnp.zeros((1, ctx_len, ctx_dim), dtype=dtype)
+    real_cfg, real_params = load_ltx_transformer_params(tr_path, dtype=dtype)
+    real_params = cache_prompt_kv(real_params, context, SIGMAS[:-1], real_cfg, "w8a16")
+
+    hdr, meta, _ = read_safetensors_header(tr_path)
+    abs_cfg, abs_params = build_abstract_ltx_params(
+        hdr, meta, prompt_shape=context.shape, sigmas=SIGMAS[:-1], dtype=dtype,
+    )
+    assert abs_cfg == real_cfg
+    assert jax.tree_util.tree_structure(abs_params) == jax.tree_util.tree_structure(real_params)
+    for a_leaf, r_leaf in zip(jax.tree_util.tree_leaves(abs_params), jax.tree_util.tree_leaves(real_params)):
+        assert a_leaf.shape == r_leaf.shape
+        assert jnp.dtype(a_leaf.dtype) == jnp.dtype(r_leaf.dtype)
+
+    res = precompile_ltx_denoise(
+        hdr,
+        meta,
+        prompt_shape=context.shape,
+        quant_mode="w8a16",
+        attention_backend="jax",
+        dtype=dtype,
+        buckets=(9,),
+        canvas=32,
+    )
+    assert res["backend"] == "jax"
+    assert res["buckets"] == [17]
+
+
+def test_parallel_range_download_and_remote_header(tmp_path, monkeypatch):
+    import hashlib
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from tpu.weights import _download_range_parallel, fetch_remote_safetensors_header
+
+    st_path = tmp_path / "remote.safetensors"
+    save_file(
+        {"model.diffusion_model.test": np.arange(4096, dtype=np.float32)},
+        str(st_path),
+        metadata={"config": json.dumps({"transformer": {"num_layers": 2}})},
+    )
+    payload = st_path.read_bytes()
+    expected_sha = hashlib.sha256(payload).hexdigest()
+    seen_auth: list[str | None] = []
+
+    class _RangeHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen_auth.append(self.headers.get("Authorization"))
+            rng_hdr = self.headers.get("Range")
+            if rng_hdr and rng_hdr.startswith("bytes="):
+                s_str, e_str = rng_hdr[6:].split("-", 1)
+                start = int(s_str)
+                end = int(e_str) if e_str else len(payload) - 1
+                end = min(end, len(payload) - 1)
+                chunk = payload[start : end + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.end_headers()
+                self.wfile.write(chunk)
+            else:
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        def log_message(self, *args):
+            pass
+
+    monkeypatch.setenv("HF_TOKEN", "hf_test_token_123")
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _RangeHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        url = f"http://127.0.0.1:{port}/remote.safetensors"
+        hdr, meta = fetch_remote_safetensors_header(url, initial_bytes=64)
+        assert "model.diffusion_model.test" in hdr
+        assert json.loads(meta["config"])["transformer"]["num_layers"] == 2
+
+        dst = tmp_path / "downloaded.part"
+        digest, got = _download_range_parallel(url, dst, len(payload), chunks=4)
+        assert got == len(payload)
+        assert digest == expected_sha
+        assert dst.read_bytes() == payload
+        assert all(a == "Bearer hf_test_token_123" for a in seen_auth)
+    finally:
+        srv.shutdown()
+        srv.server_close()

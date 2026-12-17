@@ -14,15 +14,17 @@ import gc
 import json
 import logging
 import os
+import queue
 import sys
+import threading
 import time
 from pathlib import Path
 
-from kukkiri.weights import MODELS, default_dir, download, missing, version_of
+from kukkiri.weights import MODELS, default_dir, is_ltx, missing, version_of
 from tpu.pipeline import TpuConfig, TpuProgressEvent, restore_video
-from tpu.runtime import configure_xla_cache, detect_tpu, preferred_compute_dtype
+from tpu.runtime import DEFAULT_LTX_FRAME_BUCKETS, configure_xla_cache, detect_tpu, preferred_compute_dtype
 from tpu.video_io import probe_ffmpeg_capabilities
-from tpu.weights import ensure_weights
+from tpu.weights import download_weights_fast, ensure_weights, read_safetensors_header
 
 
 def _parse_seconds(text: str) -> float:
@@ -70,10 +72,141 @@ def _cmd_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_buckets(spec: str) -> tuple[int, ...]:
+    text = spec.strip().lower()
+    if text == "all":
+        return DEFAULT_LTX_FRAME_BUCKETS
+    vals = tuple(int(part.strip()) for part in text.split(",") if part.strip())
+    if not vals or any(v <= 0 for v in vals):
+        raise argparse.ArgumentTypeError(f"invalid bucket list {spec!r}; expected comma-separated positive ints or 'all'")
+    return vals
+
+
 def _cmd_download(args: argparse.Namespace) -> int:
     ver = version_of(args.model)
     dest = Path(args.folder) if args.folder else default_dir(ver)
-    download(dest, version=ver, repair=args.repair)
+    info = detect_tpu()
+    do_precompile = (args.precompile is True) or (args.precompile is None and info.is_tpu and is_ltx(ver))
+
+    if not do_precompile:
+        download_weights_fast(dest, version=ver, repair=args.repair, ltx_only=args.ltx_only)
+        return 0
+
+    cache_dir = configure_xla_cache(args.xla_cache)
+    dtype = preferred_compute_dtype(info)
+    buckets = _parse_buckets(args.precompile_buckets)
+    print(
+        f"Downloading kiyo-{ver} into {dest} while precompiling XLA cache ({cache_dir}) "
+        f"on {info.summary} (buckets={buckets}, quant={args.quant}, attention={args.attention})..."
+    )
+
+    jobs: queue.Queue = queue.Queue()
+    precompile_errors: list[str] = []
+    precompile_done: list[str] = []
+    prompt_shape_holder: list[tuple[int, ...]] = [(1, 1024, 4096)]
+    detector_queued = threading.Event()
+    vae_queued = threading.Event()
+
+    def _compiler_worker() -> None:
+        from kukkiri.geometry import LEAD
+        import numpy as np
+        from tpu.detector_jax import JaxMosaicDetector
+        from tpu.ltx_restorer import precompile_ltx_denoise
+        from tpu.ltx_vae import JaxLtxVae
+
+        while True:
+            item = jobs.get()
+            if item is None:
+                jobs.task_done()
+                break
+            kind = item[0]
+            try:
+                if kind == "ltx":
+                    _, hdr, meta = item
+                    res = precompile_ltx_denoise(
+                        hdr,
+                        meta,
+                        prompt_shape=prompt_shape_holder[0],
+                        quant_mode=args.quant,
+                        attention_backend=args.attention,
+                        dtype=dtype,
+                        buckets=buckets,
+                    )
+                    precompile_done.append(
+                        f"ltx({res['backend']}/{res['quant']}, buckets={res['buckets']}, {res['compile_s']}s)"
+                    )
+                elif kind == "detector":
+                    _, onnx_path = item
+                    t0 = time.time()
+                    det = JaxMosaicDetector(onnx_path, backend="jax", dtype=dtype)
+                    det.warm()
+                    del det
+                    gc.collect()
+                    precompile_done.append(f"detector({time.time() - t0:.1f}s)")
+                elif kind == "vae":
+                    _, vae_path = item
+                    from tpu.ltx_restorer import pad_len
+                    from tpu.runtime import select_bucket
+
+                    t0 = time.time()
+                    vae = JaxLtxVae(vae_path, dtype=dtype)
+                    norm_buckets = tuple(dict.fromkeys(select_bucket(pad_len(b), DEFAULT_LTX_FRAME_BUCKETS) for b in buckets))
+                    for b in norm_buckets:
+                        blank = np.zeros((1, b, 512, 512, 3), dtype=np.uint8)
+                        z = vae.encode_bgr_u8(blank)
+                        z.block_until_ready()
+                        y, _ = vae.decode_bgr_u8(z)
+                        del z, y
+                    lead_blank = np.zeros((1, LEAD, 512, 512, 3), dtype=np.uint8)
+                    zl = vae.encode_bgr_u8(lead_blank)
+                    zl.block_until_ready()
+                    del zl, vae
+                    gc.collect()
+                    precompile_done.append(f"vae({time.time() - t0:.1f}s)")
+            except Exception as e:
+                logging.getLogger(__name__).warning("TPU precompile (%s) skipped: %s", kind, e)
+                precompile_errors.append(f"{kind}: {e}")
+            finally:
+                jobs.task_done()
+
+    worker = threading.Thread(target=_compiler_worker, name="tpu-xla-precompile", daemon=True)
+    worker.start()
+
+    def _on_header(hdr: dict, meta: dict) -> None:
+        jobs.put(("ltx", hdr, meta))
+
+    def _on_file(key: str, path: Path) -> None:
+        if key == "prompt.safetensors":
+            try:
+                phdr, _, _ = read_safetensors_header(path)
+                if "video_encoding" in phdr:
+                    prompt_shape_holder[0] = tuple(int(d) for d in phdr["video_encoding"]["shape"])
+            except Exception:
+                pass
+        elif key == "detector-restore-b32-fp16.onnx" and not args.ltx_only and not detector_queued.is_set():
+            detector_queued.set()
+            jobs.put(("detector", path))
+        elif key == "vae.safetensors" and not vae_queued.is_set():
+            vae_queued.set()
+            jobs.put(("vae", path))
+
+    try:
+        download_weights_fast(
+            dest,
+            version=ver,
+            repair=args.repair,
+            ltx_only=args.ltx_only,
+            on_file_ready=_on_file,
+            on_transformer_header=_on_header,
+        )
+    finally:
+        jobs.put(None)
+        worker.join()
+
+    if precompile_done:
+        print("XLA precompile complete:", ", ".join(precompile_done))
+    if precompile_errors:
+        print("XLA precompile warnings:", "; ".join(precompile_errors), file=sys.stderr)
     return 0
 
 
@@ -255,6 +388,17 @@ def build_parser() -> argparse.ArgumentParser:
     pd.add_argument("folder", nargs="?", default=None)
     pd.add_argument("--model", default="kiyo-ltx-v1.1", choices=MODELS)
     pd.add_argument("--repair", action="store_true")
+    pd.add_argument("--ltx-only", action="store_true", help="Download only LTX transformer/VAE/prompt/LoRA files")
+    pd.add_argument("--xla-cache", default=None, help="Persistent XLA cache directory for overlapped precompilation")
+    pd.add_argument(
+        "--precompile",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Overlap XLA precompilation with weight download (default: auto-enabled on TPU)",
+    )
+    pd.add_argument("--precompile-buckets", default="97", help="Comma-separated frame buckets to precompile, or 'all'")
+    pd.add_argument("--quant", default="w8a16", choices=("w8a16", "w8a8"), help="Quantization mode to precompile")
+    pd.add_argument("--attention", default="auto", choices=("auto", "pallas", "flash", "jax"), help="Attention backend to precompile")
     pd.set_defaults(func=_cmd_download)
 
     # benchmark
