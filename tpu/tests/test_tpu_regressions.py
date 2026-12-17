@@ -373,3 +373,16 @@ def test_parallel_range_download_and_remote_header(tmp_path, monkeypatch):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_precompile_worker_symbols_importable() -> None:
+    """Verify every class/function imported by `tpu download-weights` precompile exists."""
+    from tpu.basicvsrpp_jax import JaxVideoRestorer
+    from tpu.detector_jax import JaxMosaicDetector
+    from tpu.ltx_restorer import precompile_ltx_denoise
+    from tpu.ltx_vae import JaxLtxVae
+
+    assert hasattr(JaxVideoRestorer, "warm")
+    assert callable(JaxMosaicDetector)
+    assert callable(precompile_ltx_denoise)
+    assert callable(JaxLtxVae)

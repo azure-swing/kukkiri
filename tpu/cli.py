@@ -111,7 +111,7 @@ def _cmd_download(args: argparse.Namespace) -> int:
     def _compiler_worker() -> None:
         from kukkiri.geometry import LEAD
         import numpy as np
-        from tpu.basicvsrpp_jax import JaxBasicVSRPP
+        from tpu.basicvsrpp_jax import JaxVideoRestorer
         from tpu.detector_jax import JaxMosaicDetector
         from tpu.ltx_restorer import precompile_ltx_denoise
         from tpu.ltx_vae import JaxLtxVae
@@ -147,7 +147,7 @@ def _cmd_download(args: argparse.Namespace) -> int:
                 elif kind == "restorer":
                     _, restorer_path = item
                     t0 = time.time()
-                    vsr = JaxBasicVSRPP(restorer_path, dtype=dtype)
+                    vsr = JaxVideoRestorer(restorer_path, dtype=dtype)
                     vsr.warm()
                     del vsr
                     gc.collect()
