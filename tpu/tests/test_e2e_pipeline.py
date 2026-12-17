@@ -136,3 +136,144 @@ def test_tpu_patch_writer_zero_torch(tmp_path: Path):
     pw.write({}, 1)
     pw.close()
     assert patch_file.is_file() and patch_file.stat().st_size > 0
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+def test_prepare_section_zero_torch(tmp_path: Path, monkeypatch):
+    """Verify --start/--duration section cutting works with zero PyTorch installed."""
+    import sys
+    from tpu.video_io import prepare_section
+
+    src = tmp_path / "sec_in.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=30:duration=2",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            str(src),
+        ],
+        check=True,
+    )
+    monkeypatch.setitem(sys.modules, "torch", None)
+    cut_path, is_sec = prepare_section(src, tmp_path, start=0.5, duration=1.0)
+    assert is_sec is True
+    assert cut_path.is_file() and cut_path.stat().st_size > 0
+    info = probe(cut_path)
+    assert info["width"] == 160 and info["height"] == 120
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+def test_non_mp4_audio_muxing_and_repair(tmp_path: Path):
+    """Verify non-MP4 audio (wmav2) works in both ensure_muxable_audio+LiveMuxer and repair_source_sw."""
+    from kukkiri.mux import LiveMuxer
+    from tpu.video_io import TpuVideoWriter, ensure_muxable_audio, repair_source_sw
+
+    mkv = tmp_path / "in_wma.mkv"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=30:duration=1",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "wmav2",
+            str(mkv),
+        ],
+        check=True,
+    )
+
+    repaired = repair_source_sw(mkv, tmp_path)
+    assert repaired.is_file() and repaired.stat().st_size > 0
+
+    audio_src = ensure_muxable_audio(mkv, tmp_path)
+    assert audio_src != mkv and audio_src.is_file()
+
+    out_mp4 = tmp_path / "muxed.mp4"
+    mux = LiveMuxer(audio_src, out_mp4, 30.0, 1.0, codec="h264")
+    writer = TpuVideoWriter(160, 120, 30.0, 18, mux.stdin, codec="h264")
+    frame = np.zeros((120, 160, 3), dtype=np.uint8)
+    for _ in range(30):
+        writer.write(frame)
+    writer.close()
+    mux.close()
+    assert out_mp4.is_file() and out_mp4.stat().st_size > 0
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+def test_odd_dims_ffmpeg_scale_stride_and_abort(tmp_path: Path):
+    """Verify odd-dim encoding, FFmpeg-side scale+stride decimation, and deadlock-free stop()."""
+    from kukkiri.mux import LiveMuxer
+    from tpu.video_io import TpuFrameStore, TpuVideoWriter, encoder_args
+
+    # 1. libx265 pools param
+    x265_args = encoder_args("hevc", 14, None)
+    assert "libx265" in x265_args and "-x265-params" in x265_args
+
+    # 2. Odd 161x120 encodes cleanly without libx264 crash
+    src = tmp_path / "v60.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=60:duration=1",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            str(src),
+        ],
+        check=True,
+    )
+    out_odd = tmp_path / "odd.mp4"
+    mux = LiveMuxer(src, out_odd, 30.0, 0.5, codec="h264")
+    writer = TpuVideoWriter(161, 120, 30.0, 18, mux.stdin, codec="h264")
+    f_odd = np.zeros((120, 161, 3), dtype=np.uint8)
+    for _ in range(15):
+        writer.write(f_odd)
+    writer.close()
+    mux.close()
+    odd_info = probe(out_odd)
+    assert odd_info["width"] == 162 and odd_info["height"] == 120
+
+    # 3. FFmpeg-side scale_to + stride=2 decimation
+    store = TpuFrameStore(src, batch=8, scale_to=(90, 160), stride=2)
+    frames = [f for b in store.iter_batches() for f in b]
+    assert len(frames) == 30
+    assert frames[0].shape == (90, 160, 3) and frames[0].dtype == np.uint8
+
+    # 4. Deadlock-free stop() mid-stream
+    store2 = TpuFrameStore(src, batch=4)
+    it = store2.iter_batches()
+    first = next(it)
+    assert len(first) == 4
+    store2.stop()
+    for _ in it:
+        pass
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+def test_e2e_full_frame_async_with_wmav2_and_section(tmp_path: Path, monkeypatch):
+    """Verify full-frame async decode/encode E2E with wmav2 audio and --start/--duration."""
+    src = tmp_path / "ff_in.mkv"
+    dst = tmp_path / "ff_out.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=30:duration=2",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "wmav2",
+            str(src),
+        ],
+        check=True,
+    )
+    monkeypatch.setattr("tpu.pipeline.ensure_weights", lambda wdir, model: (tmp_path, "ltx-v1.1"))
+    monkeypatch.setattr("tpu.pipeline.detect_tpu", lambda: type("Info", (), {"summary": "MockTPU", "is_tpu": False, "backend": "cpu"})())
+    monkeypatch.setattr("tpu.pipeline.preferred_compute_dtype", lambda info=None: np.float32)
+
+    cfg = TpuConfig(model="kiyo-ltx-v1.1", warm=False, full_frame=True, start_s=0.3, duration_s=0.8)
+    res = restore_video(
+        src,
+        dst,
+        weights_dir=tmp_path,
+        config=cfg,
+        ltx_restorer=_DummyLtx(),
+    )
+    assert dst.is_file() and dst.stat().st_size > 0
+    assert res.frames >= 20
+    info = probe(dst)
+    assert info["width"] == 160 and info["height"] == 120

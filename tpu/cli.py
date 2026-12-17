@@ -21,6 +21,7 @@ from pathlib import Path
 from kukkiri.weights import MODELS, default_dir, download, missing, version_of
 from tpu.pipeline import TpuConfig, TpuProgressEvent, restore_video
 from tpu.runtime import configure_xla_cache, detect_tpu, preferred_compute_dtype
+from tpu.video_io import probe_ffmpeg_capabilities
 
 
 def _parse_seconds(text: str) -> float:
@@ -41,7 +42,7 @@ def _default_output(src: Path, model: str) -> Path:
 def _cmd_check(args: argparse.Namespace) -> int:
     info = detect_tpu()
     cache = configure_xla_cache(args.xla_cache)
-    ffmpeg = shutil.which(args.ffmpeg) or args.ffmpeg
+    ff = probe_ffmpeg_capabilities(args.ffmpeg)
     ver = version_of(args.model)
     wdir = Path(args.weights) if args.weights else default_dir(ver)
     miss = missing(wdir, ver)
@@ -55,7 +56,11 @@ def _cmd_check(args: argparse.Namespace) -> int:
         "cpu_count": os.cpu_count(),
         "compute_dtype": str(preferred_compute_dtype(info)),
         "xla_cache_dir": str(cache),
-        "ffmpeg": ffmpeg,
+        "ffmpeg": ff["ffmpeg"],
+        "ffprobe": ff["ffprobe"],
+        "ffmpeg_version": ff["ffmpeg_version"],
+        "ffmpeg_encoders": ff["encoders"],
+        "pyav": ff["pyav"],
         "model": f"kiyo-{ver}",
         "weights_dir": str(wdir),
         "weights_missing": miss,

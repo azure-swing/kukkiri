@@ -33,9 +33,10 @@ All TPU code is isolated inside this `tpu/` directory so upstream `kukkiri/` fil
 6. **Pure JAX BasicVSR++ with DCNv2 + Double `lax.scan` (`tpu/basicvsrpp_jax.py`)**
    - Pure JAX modulated deformable convolution (`deform_conv2d_nhwc`) + `SPyNet` + double `lax.scan` across frames and ResBlocks with fused `uint8 BGR <-> BF16 RGB` I/O inside XLA for small mosaics (`< --ltx-min-size`) or `kiyo-v4` mode.
    - Tip: pass `--ltx-min-size 0` on TPU v6e to route **all** mosaics straight to LTX-2.5 and skip BasicVSR++ entirely.
-7. **Full Transcoding, Audio, Subtitles & Streaming Parity (`tpu/video_io.py`, `tpu/pipeline.py`)**
-   - Reuses `kukkiri.video_io`, `kukkiri.mux.LiveMuxer`, `kukkiri.tracker.GappedTracker`, `kukkiri.geometry`, and `kukkiri.patch`.
-   - Preserves audio tracks, embedded subtitles (MP4 text / MKV full), SAR, rotation, VFR frame-repeat sync, face-mosaic exclusion, Gaussian local-mean color matching, `--start`/`--duration` section cuts, `--live` HLS streaming, `--patch` delta files, and damaged-file auto-repair.
+7. **CPU-Optimized FFmpeg Decode/Encode & Full Muxing Parity (`tpu/video_io.py`, `tpu/pipeline.py`)**
+   - Tuned for hardware-codec-free TPU VMs (no NVDEC/NVENC): multi-threaded FFmpeg decode (`-threads`, `-filter_threads`), FFmpeg-side downscaling (`--max-1080p`) and stride decimation (`select`), zero-copy per-frame pipe reads, enlarged Linux pipes (`F_SETPIPE_SZ`), explicit `libx264`/`libx265` thread-pool control (`-x265-params pools=...`), bounded async writer queue, and async decode/encode overlap in `--full-frame`.
+   - Zero-PyTorch section cutting (`--start`/`--duration`), automatic odd-dimension padding, and audio-only AAC transcoding for non-MP4 audio (WMA/Vorbis/DTS/FLAC) with zero video re-encoding.
+   - Reuses `kukkiri.video_io`, `kukkiri.mux.LiveMuxer`, `kukkiri.tracker.GappedTracker`, `kukkiri.geometry`, and `kukkiri.patch` for audio tracks, embedded subtitles (MP4 text / MKV full), SAR, rotation, VFR sync, face-mosaic exclusion, Gaussian local-mean color matching, `--live` HLS streaming, `--patch` delta files, and damaged-file auto-repair.
 
 ---
 
