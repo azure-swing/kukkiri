@@ -238,7 +238,8 @@ class JaxLtxRestorer:
             dtype=self.dtype,
         )
         self.tr_params = cache_prompt_kv(self.tr_params, self.context, SIGMAS[:-1], self.cfg, self.quant_mode)
-        self.vae = JaxLtxVae(vae_path, dtype=self.dtype)
+        vae_quant: QuantMode = self.quant_mode if jax.default_backend() == "tpu" else "w8a16"
+        self.vae = JaxLtxVae(vae_path, dtype=self.dtype, quant_mode=vae_quant)
 
         self._auto_attention = attention_backend == "auto"
         if self._auto_attention:

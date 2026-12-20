@@ -357,7 +357,7 @@ def test_ltx_transformer_compact_ts_and_qkv_fusion_parity():
 
     cached = cache_prompt_kv(params_fused, ctx, (1.0, 0.725), cfg, "w8a16")
     assert "to_kv" not in cached["blocks"]["attn2"]
-    assert cached["prompt_kv"][0].shape == (2, 2, 1, 6, 64)
+    assert cached["prompt_kv"][0].shape == (2, 2, 1, cfg.num_attention_heads, 6, cfg.attention_head_dim)
     assert not np.array_equal(cached["prompt_kv"][0][0], cached["prompt_kv"][0][1])
     ref = tokens[:, :8].reshape(1, 2, 2, 2, 8)
     padded = jnp.pad(ref, ((0, 0), (0, 3), (0, 0), (0, 0), (0, 0)), constant_values=500)

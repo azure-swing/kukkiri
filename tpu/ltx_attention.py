@@ -227,21 +227,31 @@ def _use_large_flash_tiles() -> bool:
     return "v6" in kind or "trillium" in kind
 
 
-def _flash_attention(q, k, v, valid, split, scale, tk):
-    """Dispatch to JAX's official Pallas TPU flash_attention with SegmentIds masking."""
-    from jax.experimental.pallas.ops.tpu.flash_attention import BlockSizes, SegmentIds, flash_attention
+def _flash_block_sizes(tq_pad: int, tk_pad: int, split: int):
+    from jax.experimental.pallas.ops.tpu.flash_attention import BlockSizes
 
-    b, _, tq_pad, _ = q.shape
-    tk_pad = k.shape[2]
-    seg = _flash_segment_ids(b, tq_pad, tk_pad, tk, valid, split)
-    segment_ids = SegmentIds(q=seg[0], kv=seg[1]) if seg is not None else None
     if _use_large_flash_tiles():
+        if not split and tq_pad % 512 == 0 and tq_pad % 1024 != 0 and tk_pad >= 1024 and tk_pad % 1024 == 0:
+            # Cross-attention on LTX buckets (tq = f_lat * 512, e.g. 6656 x 1024):
+            # (512, 1024, 512) avoids Q padding/slicing completely and runs faster than padded 7168x1024.
+            return BlockSizes(block_q=512, block_k_major=1024, block_k=512, block_b=1)
         bq = next((blk for blk in (1024, 512, 256, 128) if tq_pad >= blk and tq_pad % blk == 0), 128)
         bk = next((blk for blk in (1024, 512, 256, 128) if tk_pad >= blk and tk_pad % blk == 0), 128)
     else:
         bq = next((blk for blk in (256, 128) if tq_pad % blk == 0), 128)
         bk = next((blk for blk in (512, 256, 128) if tk_pad % blk == 0), 128)
-    block_sizes = BlockSizes(block_q=bq, block_k_major=bk, block_k=bk, block_b=1)
+    return BlockSizes(block_q=bq, block_k_major=bk, block_k=bk, block_b=1)
+
+
+def _flash_attention(q, k, v, valid, split, scale, tk):
+    """Dispatch to JAX's official Pallas TPU flash_attention with SegmentIds masking."""
+    from jax.experimental.pallas.ops.tpu.flash_attention import SegmentIds, flash_attention
+
+    b, _, tq_pad, _ = q.shape
+    tk_pad = k.shape[2]
+    seg = _flash_segment_ids(b, tq_pad, tk_pad, tk, valid, split)
+    segment_ids = SegmentIds(q=seg[0], kv=seg[1]) if seg is not None else None
+    block_sizes = _flash_block_sizes(tq_pad, tk_pad, split)
     out = flash_attention(
         q,
         k,
@@ -259,11 +269,15 @@ def _flash_attention(q, k, v, valid, split, scale, tk):
 
 def _flash_tile_blocks(tq: int, tk: int, split: int) -> tuple[int, int]:
     if _use_large_flash_tiles():
-        # Pad to 1024-token multiples on v6e (e.g. 6656 -> 7168) to unlock 1024x1024
-        # tiles: ~2.16x faster self-attention and ~2.43x faster cross-attention.
+        # Pad self-attention to 1024-token multiples on v6e (e.g. 6656 -> 7168) to unlock
+        # 1024x1024 tiles (~2.16x faster). For cross-attention where tq is already a 512-multiple
+        # (every LTX bucket: 1536, 2560, 3584, 4608, 5632, 6656) and tk is a 1024-multiple,
+        # keep zero-pad 512x1024 tiles to skip Q padding/slicing across all 96 layers.
         if split:
             tile = 1024 if tq >= 1024 else 512 if tq >= 512 else 256 if tq >= 256 else 128
             return tile, tile
+        if tq >= 512 and tq % 512 == 0 and tq % 1024 != 0 and tk >= 1024 and tk % 1024 == 0:
+            return 512, 1024
         qb = 1024 if tq >= 1024 else 512 if tq >= 512 else 256 if tq >= 256 else 128
         kb = 1024 if tk >= 1024 else 512 if tk >= 512 else 256 if tk >= 256 else 128
         return qb, kb
@@ -283,7 +297,7 @@ def prepare_flash_state(
     use_flash = backend == "flash" or (backend == "auto" and jax.default_backend() == "tpu" and head_dim == 128)
     if not use_flash or head_dim != 128:
         return None
-    from jax.experimental.pallas.ops.tpu.flash_attention import BlockSizes, SegmentIds
+    from jax.experimental.pallas.ops.tpu.flash_attention import SegmentIds
 
     split = tk // 2 if valid_tokens is not None else 0
     qb, kb = _flash_tile_blocks(tq, tk, split)
@@ -294,14 +308,9 @@ def prepare_flash_state(
     valid = jnp.asarray(tk if valid_tokens is None else valid_tokens, dtype=jnp.int32)
     seg = _flash_segment_ids(batch, tq_pad, tk_pad, tk, valid, split)
     seg_ids = SegmentIds(q=seg[0], kv=seg[1]) if seg is not None else None
-    if _use_large_flash_tiles():
-        bq = next((blk for blk in (1024, 512, 256, 128) if tq_pad >= blk and tq_pad % blk == 0), 128)
-        bk = next((blk for blk in (1024, 512, 256, 128) if tk_pad >= blk and tk_pad % blk == 0), 128)
-    else:
-        bq = next((blk for blk in (256, 128) if tq_pad % blk == 0), 128)
-        bk = next((blk for blk in (512, 256, 128) if tk_pad % blk == 0), 128)
-    block_sizes = BlockSizes(block_q=bq, block_k_major=bk, block_k=bk, block_b=1)
-    active_mask = _active(jnp.arange(tq_pad, dtype=jnp.int32), valid, split)[None, None, :, None] if split else None
+    block_sizes = _flash_block_sizes(tq_pad, tk_pad, split)
+    # Build active_mask over the sliced real length `tq` (avoids masking discarded pad rows).
+    active_mask = _active(jnp.arange(tq, dtype=jnp.int32), valid, split)[None, None, :, None] if split else None
     return (q_extra, k_extra, seg_ids, block_sizes, active_mask, 1.0 / math.sqrt(head_dim))
 
 
@@ -324,9 +333,11 @@ def flash_attention_bhtd(q: jax.Array, k: jax.Array, v: jax.Array, tq: int, stat
         sm_scale=scale,
         block_sizes=block_sizes,
     ).astype(q.dtype)
+    if q_extra:
+        out = out[:, :, :tq]
     if active_mask is not None:
         out = jnp.where(active_mask, out, jnp.zeros((), dtype=out.dtype))
-    return out[:, :, :tq]
+    return out
 
 
 def ltx_attention(q, k, v, *, valid_tokens=None, backend: AttentionBackend = "auto", interpret=False):

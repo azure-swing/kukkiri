@@ -264,6 +264,60 @@ def causal_conv3d_ndhwc(
     return y
 
 
+def causal_conv3d_w8a8_ndhwc(
+    x: jax.Array,
+    weight_i8_dhwio: jax.Array,
+    weight_scale: jax.Array,
+    bias: jax.Array | None = None,
+    stride: tuple[int, int, int] = (1, 1, 1),
+    dilation: tuple[int, int, int] = (1, 1, 1),
+    causal: bool = True,
+    spatial_padding_mode: str = "zeros",
+) -> jax.Array:
+    """Native INT8xINT8 -> INT32 3D causal convolution on TPU v6e MXU.
+
+    Quantizes activations per-tensor symmetrically before temporal/spatial padding
+    (halving HBM pad copy bandwidth) and rescales with per-output-channel FP32
+    ``weight_scale`` after INT32 accumulation.
+    """
+    kt, kh, kw = weight_i8_dhwio.shape[:3]
+    front = (kt - 1) if causal else (kt - 1) // 2
+    back = 0 if causal else front
+
+    x_f32 = x.astype(jnp.float32)
+    max_abs = jnp.maximum(jnp.max(jnp.abs(x_f32), keepdims=True), 1e-8)
+    act_scale = max_abs * (1.0 / 127.0)
+    x_i8 = jnp.clip(jnp.round(x_f32 * (127.0 / max_abs)), -127.0, 127.0).astype(jnp.int8)
+
+    if front > 0 or back > 0:
+        x_i8 = jnp.pad(x_i8, ((0, 0), (front, back), (0, 0), (0, 0), (0, 0)), mode="edge")
+
+    ph, pw = kh // 2, kw // 2
+    if spatial_padding_mode == "zeros":
+        conv_pad = ((0, 0), (ph, ph), (pw, pw))
+    else:
+        pad_mode = "reflect" if spatial_padding_mode == "reflect" else "edge"
+        if ph > 0 or pw > 0:
+            x_i8 = jnp.pad(x_i8, ((0, 0), (0, 0), (ph, ph), (pw, pw), (0, 0)), mode=pad_mode)
+        conv_pad = ((0, 0), (0, 0), (0, 0))
+
+    y_i32 = lax.conv_general_dilated(
+        lhs=x_i8,
+        rhs=weight_i8_dhwio,
+        window_strides=stride,
+        padding=conv_pad,
+        rhs_dilation=dilation,
+        dimension_numbers=("NDHWC", "DHWIO", "NDHWC"),
+        preferred_element_type=jnp.int32,
+    )
+    y = (y_i32.astype(jnp.float32) * act_scale * weight_scale.astype(jnp.float32)[None, None, None, None, :]).astype(
+        x.dtype
+    )
+    if bias is not None:
+        y = y + bias.astype(x.dtype)
+    return y
+
+
 # ---------------------------------------------------------------------------
 # Bilinear grid_sample & Deformable Convolution v2 (for BasicVSR++)
 # ---------------------------------------------------------------------------

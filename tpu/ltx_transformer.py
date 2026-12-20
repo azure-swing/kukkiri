@@ -322,7 +322,12 @@ def cache_prompt_kv(params, context, sigmas, cfg: LtxTransformerConfig, quant_mo
                 table, kv, norm = fields
                 x = _modulate_prompt(ctx, table, prompt_ts)
                 k, v = jnp.split(_qlinear(x, kv, quant_mode), 2, axis=-1)
-                return rms_norm(k, norm, eps=cfg.norm_eps), v
+                k = rms_norm(k, norm, eps=cfg.norm_eps)
+                # Pre-store in (B, H, T_ctx, D) layout to eliminate 192 runtime transposes in scan.
+                b_c, t_c = ctx.shape[:2]
+                kh = jnp.swapaxes(k.reshape(b_c, t_c, cfg.num_attention_heads, cfg.attention_head_dim), 1, 2)
+                vh = jnp.swapaxes(v.reshape(b_c, t_c, cfg.num_attention_heads, cfg.attention_head_dim), 1, 2)
+                return kh, vh
 
             return jax.lax.map(layer, (tables, layers, norms))
 
@@ -425,8 +430,11 @@ def _attention_block(
 
     if flash_state is not None:
         qh = jnp.swapaxes(q.reshape(b, t, heads, head_dim), 1, 2)
-        kh = jnp.swapaxes(k.reshape(b, k.shape[1], heads, head_dim), 1, 2)
-        vh = jnp.swapaxes(v.reshape(b, v.shape[1], heads, head_dim), 1, 2)
+        if "cached_kv" in p and k.ndim == 4:
+            kh, vh = k, v
+        else:
+            kh = jnp.swapaxes(k.reshape(b, k.shape[1], heads, head_dim), 1, 2)
+            vh = jnp.swapaxes(v.reshape(b, v.shape[1], heads, head_dim), 1, 2)
         if pe is not None:
             if rope_bhtd is not None:
                 half = head_dim // 2
@@ -444,8 +452,12 @@ def _attention_block(
             k = apply_rope(k, pe[0], pe[1], rope_type, heads)
 
         qh = q.reshape(b, t, heads, head_dim)
-        kh = k.reshape(b, k.shape[1], heads, head_dim)
-        vh = v.reshape(b, v.shape[1], heads, head_dim)
+        if "cached_kv" in p and k.ndim == 4:
+            kh = jnp.swapaxes(k, 1, 2)
+            vh = jnp.swapaxes(v, 1, 2)
+        else:
+            kh = k.reshape(b, k.shape[1], heads, head_dim)
+            vh = v.reshape(b, v.shape[1], heads, head_dim)
 
         out = ltx_attention(qh, kh, vh, valid_tokens=valid_tokens, backend=backend)
 
@@ -1190,7 +1202,14 @@ def build_abstract_ltx_params(
             blocks.pop("prompt_scale_shift_table")
             attn2.pop("to_kv")
             attn2.pop("k_norm")
-            kv_shape = (len(sigmas), cfg.num_layers, prompt_shape[0], prompt_shape[1], cfg.inner_dim)
+            kv_shape = (
+                len(sigmas),
+                cfg.num_layers,
+                prompt_shape[0],
+                cfg.num_attention_heads,
+                prompt_shape[1],
+                cfg.attention_head_dim,
+            )
             params["prompt_kv"] = (
                 jax.ShapeDtypeStruct(kv_shape, dtype),
                 jax.ShapeDtypeStruct(kv_shape, dtype),
