@@ -20,7 +20,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from tpu.ops import QuantMode, causal_conv3d_ndhwc, causal_conv3d_w8a8_ndhwc, group_norm_ndhwc, pixel_norm, silu
-from tpu.weights import raw_to_jax, read_safetensors_numpy
+from tpu.weights import raw_to_f32_np, raw_to_jax, read_safetensors_numpy
 
 
 @dataclass(frozen=True)
@@ -151,6 +151,10 @@ def _resnet_block_3d(
             causal=causal,
             spatial_padding_mode=cfg.spatial_padding_mode,
         )
+    # Prevent XLA TPU from fusing pixel_norm's FP32 upcast and x*x into conv1's
+    # output epilogue, which otherwise duplicates conv1's output as two FP32
+    # tensors + two layout copies per ResBlock (-50.1 ms/clip on v6e, 50.0 dB PSNR).
+    h = jax.lax.optimization_barrier(h)
     h = _norm_ndhwc(h, p.get("norm2"), cfg)
     h = silu(h)
     if "conv2_w_i8" in p:
@@ -261,6 +265,14 @@ def _quantize_conv3d_weight_i8(w_dhwio: jax.Array) -> tuple[jax.Array, jax.Array
     return wi8, sc
 
 
+def _quantize_conv3d_weight_i8_host(raw_arr: np.ndarray, st_dtype: str) -> tuple[jax.Array, jax.Array]:
+    """Quantize PyTorch (O, I, D, H, W) weight to DHWIO INT8 on host CPU before H2D upload."""
+    wf = np.transpose(raw_to_f32_np(raw_arr, st_dtype), (2, 3, 4, 1, 0))
+    sc = np.maximum(np.max(np.abs(wf), axis=(0, 1, 2, 3)), 1e-8) / 127.0
+    wi8 = np.clip(np.round(wf / sc[None, None, None, None, :]), -127.0, 127.0).astype(np.int8)
+    return jnp.asarray(wi8, dtype=jnp.int8), jnp.asarray(sc, dtype=jnp.float32)
+
+
 def _extract_resnet_params(
     raw: dict[str, tuple[np.ndarray, str]],
     prefix: str,
@@ -268,11 +280,9 @@ def _extract_resnet_params(
     *,
     quantize_w8a8: bool = False,
 ) -> dict[str, Any]:
-    w1 = _oidhw_to_dhwio(raw_to_jax(*raw[f"{prefix}.conv1.conv.weight"], dtype))
-    w2 = _oidhw_to_dhwio(raw_to_jax(*raw[f"{prefix}.conv2.conv.weight"], dtype))
     if quantize_w8a8:
-        w1_i8, w1_sc = _quantize_conv3d_weight_i8(w1)
-        w2_i8, w2_sc = _quantize_conv3d_weight_i8(w2)
+        w1_i8, w1_sc = _quantize_conv3d_weight_i8_host(*raw[f"{prefix}.conv1.conv.weight"])
+        w2_i8, w2_sc = _quantize_conv3d_weight_i8_host(*raw[f"{prefix}.conv2.conv.weight"])
         out: dict[str, Any] = {
             "conv1_w_i8": w1_i8,
             "conv1_w_sc": w1_sc,
@@ -280,6 +290,8 @@ def _extract_resnet_params(
             "conv2_w_sc": w2_sc,
         }
     else:
+        w1 = _oidhw_to_dhwio(raw_to_jax(*raw[f"{prefix}.conv1.conv.weight"], dtype))
+        w2 = _oidhw_to_dhwio(raw_to_jax(*raw[f"{prefix}.conv2.conv.weight"], dtype))
         out = {
             "conv1_w": w1,
             "conv2_w": w2,
