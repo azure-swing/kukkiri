@@ -302,8 +302,10 @@ class JaxLtxRestorer:
     def restore_canvas(self, crops: np.ndarray, lead: np.ndarray | None = None) -> np.ndarray:
         """Restore a BGR uint8 clip ``(N, H, W, 3)`` using LTX-2.5 on TPU.
 
-        Only the transformer is bucketed. The VAE sees the same 8k+1 frames as the
-        original model, including on a short final clip of a long video.
+        The transformer and the strictly causal 3D VAE encoder both reuse static
+        buckets (trailing padding cannot affect earlier causal latents). The
+        noncausal decoder still receives exactly ``min_m`` frames so real frames
+        stay numerically identical to upstream.
         """
         t0 = time.time()
         x_bgr = np.ascontiguousarray(crops, dtype=np.uint8)
@@ -317,15 +319,22 @@ class JaxLtxRestorer:
         # change real frames even if the transformer's keys were masked.
         min_m = pad_len(n)
         m = select_bucket(min_m, self.buckets)
-        if min_m > n:
-            padded = np.empty((min_m, h, w, 3), dtype=np.uint8)
+        enc_m = m if (self.vae_tile_frames <= 0 and m > min_m) else min_m
+        if enc_m > n:
+            padded = np.empty((enc_m, h, w, 3), dtype=np.uint8)
             padded[:n] = x_bgr
             padded[n:] = x_bgr[-1]
             x_bgr = padded
 
-        ref_latent = self.vae.encode_bgr_u8(x_bgr[None], temporal_tile_frames=self.vae_tile_frames)
-        b, valid_f, h_lat, w_lat, c = ref_latent.shape
+        valid_f = (min_m - 1) // SCALE_T + 1
         f_lat = (m - 1) // SCALE_T + 1
+        enc_latent = self.vae.encode_bgr_u8(x_bgr[None], temporal_tile_frames=self.vae_tile_frames)
+        b, _, h_lat, w_lat, c = enc_latent.shape
+        if enc_latent.shape[1] > valid_f:
+            # Causal encoder guarantees [:valid_f] matches encoding at min_m exactly.
+            ref_latent = enc_latent[:, :valid_f]
+        else:
+            ref_latent = enc_latent
         if f_lat > valid_f:
             ref_latent = jnp.pad(ref_latent, ((0, 0), (0, f_lat - valid_f), (0, 0), (0, 0), (0, 0)))
         lead_f_lat = min((LEAD - 1) // SCALE_T + 1, f_lat)
@@ -345,7 +354,8 @@ class JaxLtxRestorer:
             lead_strength = self._lead_strength_zero
 
         valid_tokens = np.int32(valid_f * h_lat * w_lat)
-        out_latent = self._denoise(ref_latent, lead_latent, lead_strength, valid_tokens)[:, :valid_f]
+        denoised = self._denoise(ref_latent, lead_latent, lead_strength, valid_tokens)
+        out_latent = denoised if getattr(self.vae.cfg, "causal_decoder", False) else denoised[:, :valid_f]
 
         tile_lat = max(3, (self.vae_tile_frames + 7) // 8) if self.vae_tile_frames > 0 else 0
         out_bgr_full, is_finite = self.vae.decode_bgr_u8(out_latent, temporal_tile_latents=tile_lat)

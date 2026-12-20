@@ -7,13 +7,17 @@
    Splits closed GOPs into ``W`` shards (single ~0.5s PyAV pass) and runs ``W`` parallel
    FFmpeg ``384x384`` decoders feeding TPU RF-DETR (~45x-65x realtime on 1080p60).
    Caches per-frame detections and scene-cut flags in RAM so Stage 3 NEVER re-runs RF-DETR.
+   By default (``--scan-mode all-first``), Stage 1 completes across the whole video and
+   unloads the detector before Stage 3 starts, giving Stage 3 true zero ``tpu_lock`` contention
+   and more HBM headroom. Opt-in ``--scan-mode windowed`` overlaps S1/S3 using ``tpu_lock``.
 2. **Stage 2 — Decoupled in-memory pre-decode prefetcher (``SpanPrefetcher``)**:
    Starts decoding dirty GOP spans into bounded RAM ring buffers immediately (overlapping
    with LTX/BasicVSR++ model loading and with TPU restoration of earlier spans).
 3. **Stage 3 — Dedicated TPU restoration loop**:
    Reuses Stage-1 detections (only running full-res ``_looks_mosaic_np`` on candidate frames),
-   builds crops in parallel on CPU, runs TPU LTX/BasicVSR++ with zero ``tpu_lock`` contention,
-   and hands off finished clips without waiting for blend tail or ``libx264`` flush.
+   builds crops in parallel on CPU (with 1-deep clip prefetch), runs TPU LTX/BasicVSR++ with
+   zero ``tpu_lock`` contention (in default ``all-first`` mode), and hands off finished clips
+   without waiting for blend tail or ``libx264`` flush.
 4. **Stage 4 — Decoupled async blend + encode + Annex-B TS wrap pool**:
    Background CPU workers finish blending, encode dirty spans with matched codec/profile/color/
    timescale/fps (``sps-id=1:repeat-headers=1``), and wrap clean/restored spans to ``.ts``

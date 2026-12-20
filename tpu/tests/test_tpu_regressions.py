@@ -81,6 +81,12 @@ def test_real_vae_block_layout_is_jittable(tmp_path):
     y, finite = model.decode_bgr_u8(latent)
     assert finite and y.shape == x.shape and y.dtype == np.uint8
 
+    # Causal encoder bucketing: padding trailing frames (9 -> 17) must not change [:5] latents.
+    x_pad = np.concatenate([x, np.repeat(x[:, -1:], 8, axis=1)], axis=1)
+    latent_pad = model.encode_bgr_u8(x_pad)
+    assert latent_pad.shape == (1, 9, 4, 4, 4)
+    np.testing.assert_allclose(np.asarray(latent_pad[:, :5]), np.asarray(latent), atol=1e-5)
+
 
 @pytest.mark.parametrize("count", [1, 2, 3])
 def test_merge_in_final_scan_layout_matches_per_channel_reference(tmp_path, count):
