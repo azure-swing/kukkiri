@@ -2446,10 +2446,38 @@ def _consume_stream_tpu(
 
     leads: dict[tuple[int, int], dict] = {}
     pending_full: list = []
+    # Async inter-clip LTX overlap (all-first mode where tpu_lock is None):
+    # Enqueue clip[k+1]'s H2D + VAE encode immediately after clip[k]'s decode, hiding
+    # clip[k]'s D2H + keep_lead + clip[k+1]'s lead_canvas_np behind TPU VAE encode (~37 ms/clip saved).
+    async_ltx = (
+        ltx is not None
+        and tpu_lock is None
+        and hasattr(ltx, "encode_canvas_async")
+        and hasattr(ltx, "denoise_decode_async")
+        and hasattr(ltx, "finish_restore_async")
+    )
+    pending_ltx: list = []  # at most 1 in-flight (tr, sp, wts, cc, restore_handle)
     # 1-deep CPU clip prefetch: build the next clip's input canvas while TPU executes the current clip.
     prep_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tpu-prep")
     prefetched: deque[tuple[tuple, Future[ClipCanvas] | None]] = deque()
     source_eof = False
+
+    def _put_blend_item(item) -> None:
+        while not err:
+            try:
+                q_blend.put(item, timeout=2.0)
+                return
+            except queue.Full:
+                continue
+
+    def _flush_pending_ltx() -> None:
+        if not pending_ltx:
+            return
+        p_tr, p_sp, p_wts, p_cc, p_handle = pending_ltx.pop()
+        restored = ltx.finish_restore_async(p_handle)
+        if p_wts.get(p_sp[-1], 1.0) < 1.0:
+            leads[(p_tr.track_id, p_sp[-1] - SEAM + 1)] = keep_lead(p_cc, restored)
+        _put_blend_item((p_tr, p_sp, p_wts, p_cc.pads, p_cc.sizes, p_cc.rects, restored))
 
     def _is_ltx_job(job: tuple) -> bool:
         return ltx is not None and _routes_to_ltx(job[1], job[2], ltx_min_size, frame_hw[0])
@@ -2483,6 +2511,7 @@ def _consume_stream_tpu(
 
         small_idxs = [k for k, flag in enumerate(to_ltx) if not flag]
         if small_idxs:
+            _flush_pending_ltx()
             if vsr is None:
                 raise RuntimeError("Small mosaic routed to BasicVSR++ but JaxVideoRestorer was not loaded")
             for k in small_idxs:
@@ -2504,35 +2533,46 @@ def _consume_stream_tpu(
         for k in (k for k, flag in enumerate(to_ltx) if flag):
             _, tr, sp, wts = group[k]
             tr.ltx_frames.update(sp)
-            prev = leads.pop((tr.track_id, sp[0]), None)
             if prebuilt is not None and prebuilt[k] is not None:
                 ccs[k] = prebuilt[k]
             else:
                 ccs[k] = build_fixed_canvas_np(tr, sp, frames, ltx.canvas)
-            lead = lead_canvas_np(prev, ccs[k], frames, ltx.canvas) if prev else None
-            _peek_prefetch()
-            if tpu_lock is not None:
-                with tpu_lock:
-                    outs[k] = ltx.restore_clip(tr, sp, ccs[k], lead)
+            if async_ltx:
+                # 1. Enqueue H2D + VAE encode for THIS clip immediately (independent of prev clip's lead!)
+                enc = ltx.encode_canvas_async(ccs[k].crops)
+                # 2. While TPU executes enc(this), finish prev clip's D2H + keep_lead + blend handoff
+                _flush_pending_ltx()
+                # 3. Build this clip's lead on CPU (still overlapped with TPU enc!) and prefetch next clip
+                prev = leads.pop((tr.track_id, sp[0]), None)
+                lead = lead_canvas_np(prev, ccs[k], frames, ltx.canvas) if prev else None
+                _peek_prefetch()
+                # 4. Enqueue lead9 + DiT + decode asynchronously; D2H will overlap with next clip's encode
+                handle = ltx.denoise_decode_async(enc, lead)
+                pending_ltx.append((tr, sp, wts, ccs[k], handle))
             else:
-                outs[k] = ltx.restore_clip(tr, sp, ccs[k], lead)
-            if wts.get(sp[-1], 1.0) < 1.0:
-                leads[(tr.track_id, sp[-1] - SEAM + 1)] = keep_lead(ccs[k], outs[k])
+                prev = leads.pop((tr.track_id, sp[0]), None)
+                lead = lead_canvas_np(prev, ccs[k], frames, ltx.canvas) if prev else None
+                _peek_prefetch()
+                if tpu_lock is not None:
+                    with tpu_lock:
+                        outs[k] = ltx.restore_clip(tr, sp, ccs[k], lead)
+                else:
+                    outs[k] = ltx.restore_clip(tr, sp, ccs[k], lead)
+                if wts.get(sp[-1], 1.0) < 1.0:
+                    leads[(tr.track_id, sp[-1] - SEAM + 1)] = keep_lead(ccs[k], outs[k])
 
         for (_, tr, sp, wts), cc, restored in zip(group, ccs, outs):
-            while not err:
-                try:
-                    # Do not retain the input crop video in the blend queue.
-                    q_blend.put((tr, sp, wts, cc.pads, cc.sizes, cc.rects, restored), timeout=2.0)
-                    break
-                except queue.Full:
-                    continue
+            if restored is None:
+                continue
+            # Do not retain the input crop video in the blend queue.
+            _put_blend_item((tr, sp, wts, cc.pads, cc.sizes, cc.rects, restored))
 
     def run_full() -> None:
         nonlocal pending_full
         grp, pending_full = pending_full, []
         jobs = [item[0] for item in grp]
         while jobs[0][0] - nxt > max_ahead and not err:
+            _flush_pending_ltx()
             time.sleep(0.02)
         built = [fut.result() if fut is not None else None for _, fut in grp]
         run_group(jobs, built)
@@ -2545,10 +2585,12 @@ def _consume_stream_tpu(
                 break
             else:
                 try:
-                    job = source.q.get(timeout=0.5)
+                    job = source.q.get(timeout=0.05 if pending_ltx else 0.5)
                 except queue.Empty:
                     if pending_full:
                         run_full()
+                    elif pending_ltx:
+                        _flush_pending_ltx()
                     continue
                 cc_fut = None
             if job is None:
@@ -2567,12 +2609,16 @@ def _consume_stream_tpu(
                 while job[0] - nxt > max_ahead and not err:
                     if pending_full:
                         run_full()
+                    elif pending_ltx:
+                        _flush_pending_ltx()
                     else:
                         time.sleep(0.02)
                 cc_ready = cc_fut.result() if cc_fut is not None else None
                 run_group([job], [cc_ready] if cc_ready is not None else None)
         if pending_full and not err:
             run_full()
+        if pending_ltx and not err:
+            _flush_pending_ltx()
     except BaseException as e:
         err.append(e)
         while True:

@@ -658,21 +658,40 @@ class JaxLtxVae:
             vid = self._tiled_decode_temporal(z, tile_latents=temporal_tile_latents, overlap_latents=2)
         return (vid.astype(jnp.float32) + 1.0) * 0.5
 
+    def decode_bgr_u8_async(
+        self,
+        latents_ndhwc: jax.Array,
+        temporal_tile_latents: int = 0,
+    ):
+        """Launch BGR uint8 decode on TPU without blocking host; finish with ``finish_decode_bgr_u8``."""
+        z = latents_ndhwc.astype(self.dtype)
+        f_lat = z.shape[1]
+        if temporal_tile_latents <= 0 or f_lat <= temporal_tile_latents:
+            bgr_flat, is_finite = self._decode_bgr_u8_jit(z, self.params)
+            return ("flat", bgr_flat, is_finite)
+        arr, ok = self._tiled_decode_temporal(z, temporal_tile_latents, overlap_latents=2, bgr_u8=True)
+        return ("ready", arr, ok)
+
+    @staticmethod
+    def finish_decode_bgr_u8(handle) -> tuple[np.ndarray, bool]:
+        """Complete an async handle returned by ``decode_bgr_u8_async`` into C-contiguous BGR uint8."""
+        kind, payload, ok_val = handle
+        if kind == "ready":
+            return payload, bool(ok_val)
+        bgr_flat, is_finite = jax.device_get((payload, ok_val))
+        arr = np.asarray(bgr_flat, dtype=np.uint8)
+        b, f, h, wc = arr.shape
+        return arr.reshape(b, f, h, wc // 3, 3), bool(is_finite)
+
     def decode_bgr_u8(
         self,
         latents_ndhwc: jax.Array,
         temporal_tile_latents: int = 0,
     ) -> tuple[np.ndarray, bool]:
         """Decode ``(B, F', H', W', 128)`` latents directly into C-contiguous ``(B, F, H, W, 3)`` BGR uint8 + finiteness flag."""
-        z = latents_ndhwc.astype(self.dtype)
-        f_lat = z.shape[1]
-        if temporal_tile_latents <= 0 or f_lat <= temporal_tile_latents:
-            bgr_flat, is_finite = self._decode_bgr_u8_jit(z, self.params)
-            bgr_flat, is_finite = jax.block_until_ready((bgr_flat, is_finite))
-            arr = np.asarray(bgr_flat, dtype=np.uint8)
-            b, f, h, wc = arr.shape
-            return arr.reshape(b, f, h, wc // 3, 3), bool(is_finite)
-        return self._tiled_decode_temporal(z, temporal_tile_latents, overlap_latents=2, bgr_u8=True)
+        return self.finish_decode_bgr_u8(
+            self.decode_bgr_u8_async(latents_ndhwc, temporal_tile_latents=temporal_tile_latents)
+        )
 
     def _tiled_encode_temporal(
         self,

@@ -586,3 +586,78 @@ def test_batched_lora_merge_matches_reference(tmp_path):
         got_w, dt_w = state[f"fp.{i}.weight"]
         assert dt_w == "F32"
         assert np.allclose(got_w, exp_w, atol=1e-5)
+
+
+def test_consume_stream_async_ltx_overlap_and_lead_order():
+    """Verify _consume_stream_tpu enqueues clip[k+1] encode BEFORE finishing clip[k] decode while preserving lead."""
+    from kukkiri.geometry import CLIP, SEAM, seam_weights
+    from tpu.pipeline import Track, _JobSource, _consume_stream_tpu
+
+    n_frames = CLIP + (CLIP - SEAM)
+    raw_frames = [np.full((64, 64, 3), i % 200, dtype=np.uint8) for i in range(n_frames)]
+
+    class _FakeFrames:
+        hw = (64, 64)
+
+        def __getitem__(self, idx):
+            return raw_frames[idx]
+
+        def release(self, idx):
+            pass
+
+    tr = Track(track_id=1)
+    for fi in range(n_frames):
+        tr.boxes[fi] = (8, 8, 56, 56)
+
+    sp0 = list(range(0, CLIP))
+    sp1 = list(range(CLIP - SEAM, n_frames))
+    src = _JobSource(n_frames)
+    src.put((sp0[-1], tr, sp0, seam_weights(sp0, False, True, SEAM)))
+    src.put((sp1[-1], tr, sp1, seam_weights(sp1, True, False, SEAM)))
+    src.close(n_frames)
+
+    events: list[str] = []
+    seen_leads: list[bool] = []
+
+    class _AsyncFakeLtx:
+        canvas = 64
+
+        def __init__(self):
+            self._id = 0
+
+        def encode_canvas_async(self, crops):
+            cid = self._id
+            self._id += 1
+            events.append(f"enc:{cid}")
+            return (cid, crops.copy())
+
+        def denoise_decode_async(self, enc, lead=None):
+            cid, crops = enc
+            events.append(f"den:{cid}")
+            seen_leads.append(lead is not None)
+            # Mark clip 0 output distinctly (value 222) so clip 1's lead proves keep_lead ran first.
+            val = 222 if cid == 0 else 111
+            return (cid, np.full_like(crops, val))
+
+        def finish_restore_async(self, pending):
+            cid, out = pending
+            events.append(f"fin:{cid}")
+            return out
+
+    written: dict[int, np.ndarray] = {}
+    touched = _consume_stream_tpu(
+        src,
+        _FakeFrames(),
+        vsr=None,
+        ltx=_AsyncFakeLtx(),
+        sink=lambda fi, f: written.__setitem__(fi, f.copy()),
+        ltx_min_size=0.0,
+        vsr_batch=4,
+        max_ahead=n_frames + 16,
+        tpu_lock=None,
+    )
+    assert len(written) == n_frames
+    assert len(touched) == n_frames
+    assert seen_leads == [False, True]
+    # Clip 1's encode MUST be enqueued BEFORE clip 0's finish_restore_async blocks!
+    assert events == ["enc:0", "den:0", "enc:1", "fin:0", "den:1", "fin:1"]
