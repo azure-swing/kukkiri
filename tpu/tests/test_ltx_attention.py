@@ -332,3 +332,19 @@ def test_pallas_qkv_norm_rope_pad_and_q_norm_match_reference():
     cq_got = pallas_q_norm_bhtd(q_ref, q_nw, heads=h, norm_eps=1e-6, bt=128, interpret=True)
     cq_ref = jnp.swapaxes(q_normed.reshape(b, t, h, d), 1, 2)
     np.testing.assert_allclose(np.asarray(cq_got.astype(jnp.float32)), np.asarray(cq_ref.astype(jnp.float32)), atol=0.02, rtol=0.01)
+
+    from tpu.ltx_attention import pallas_gate_quant_bhtd_to_btd
+
+    out_pad = jnp.asarray(rng.standard_normal((b, h, t_pad, d)).astype(np.float32), jnp.bfloat16)
+    gl = jnp.asarray(rng.standard_normal((b, t, h)).astype(np.float32), jnp.bfloat16)
+    mask_bt = (jnp.arange(t) < 200)[None, :]
+    q_got, sc_got = pallas_gate_quant_bhtd_to_btd(out_pad, gl, t, active_mask_bt=mask_bt, bt=128, interpret=True)
+
+    o_ref = jnp.where(mask_bt[:, None, :, None], out_pad[:, :, :t], jnp.zeros((), jnp.bfloat16))
+    gates = (2.0 * jax.nn.sigmoid(gl.astype(jnp.float32))).astype(jnp.bfloat16)
+    o_ref = o_ref.astype(jnp.float32) * jnp.swapaxes(gates, 1, 2)[..., None].astype(jnp.float32)
+    ma = jnp.maximum(jnp.max(jnp.abs(o_ref), axis=(1, 3), keepdims=True), 1e-8)
+    q_ref_i8 = jnp.swapaxes(jnp.clip(jnp.round(o_ref * (127.0 / ma)), -127.0, 127.0).astype(jnp.int8), 1, 2).reshape(b, t, h * d)
+    sc_ref = ma[:, 0, :, :] * (1.0 / 127.0)
+    np.testing.assert_array_equal(np.asarray(q_got), np.asarray(q_ref_i8))
+    np.testing.assert_allclose(np.asarray(sc_got), np.asarray(sc_ref), atol=1e-6, rtol=1e-6)
