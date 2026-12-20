@@ -363,6 +363,7 @@ def _cmd_restore(args: argparse.Namespace) -> int:
         ffmpeg=args.ffmpeg,
         vae_tile_frames=args.vae_tile_frames,
         smart_remux=args.smart_remux,
+        scan_mode=args.scan_mode,
         scan_workers=args.scan_workers,
         scan_window_s=args.scan_window_s,
         lookahead_windows=args.lookahead_windows,
@@ -412,7 +413,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Overlap XLA precompilation with weight download (default: auto-enabled on TPU)",
     )
-    pd.add_argument("--precompile-buckets", default="97", help="Comma-separated frame buckets to precompile, or 'all'")
+    pd.add_argument(
+        "--precompile-buckets",
+        default="97",
+        help="Comma-separated frame buckets to precompile, or 'all' (recommended for videos with short tracks to avoid mid-run DiT compiles)",
+    )
     pd.add_argument("--quant", default="w8a16", choices=("w8a16", "w8a8"), help="Quantization mode to precompile")
     pd.add_argument("--attention", default="auto", choices=("auto", "pallas", "flash", "jax"), help="Attention backend to precompile")
     pd.set_defaults(func=_cmd_download)
@@ -472,22 +477,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="Pass-1 384x384 fast scan + lossless GOP stream-copy for clean segments (default: on)",
     )
     pr.add_argument(
+        "--scan-mode",
+        default="all-first",
+        choices=("all-first", "windowed"),
+        help="Smart Remux scan strategy: 'all-first' scans full video then unloads detector for zero-lock LTX (default); 'windowed' overlaps S1 scan with S3",
+    )
+    pr.add_argument(
         "--scan-workers",
         type=int,
         default=0,
-        help="Burst FFmpeg 384x384 decoders for initial lookahead window (0=auto, 2-3)",
+        help="Parallel FFmpeg 384x384 decoders for fast scan (0=auto: 4-6 in all-first, 2-3 burst in windowed)",
     )
     pr.add_argument(
         "--scan-window-s",
         type=float,
         default=120.0,
-        help="Lookahead scan window duration in seconds (default: 120s)",
+        help="Lookahead scan window duration in seconds (windowed mode, default: 120s)",
     )
     pr.add_argument(
         "--lookahead-windows",
         type=int,
         default=2,
-        help="Pause background S1 scan once this many windows are queued ahead of S2/S3 (default: 2)",
+        help="Pause background S1 scan once this many windows are queued ahead (windowed mode, default: 2)",
     )
     pr.add_argument("--ffmpeg", default="ffmpeg")
     pr.set_defaults(func=_cmd_restore)

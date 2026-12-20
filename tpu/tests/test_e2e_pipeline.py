@@ -96,6 +96,28 @@ def test_output_size_respects_custom_max_pixels():
     assert output_size(720, 1280, 1920 * 1080) is None
 
 
+def test_build_clip_canvas_np_matches_reference():
+    from types import SimpleNamespace
+
+    from kukkiri.geometry import build_clip_canvas
+    from tpu.pipeline import build_clip_canvas_np
+
+    rng = np.random.default_rng(11)
+    frames = [rng.integers(0, 256, (180, 240, 3), dtype=np.uint8) for _ in range(20)]
+    tr = SimpleNamespace(
+        start=0,
+        boxes={i: (40 + i, 30, 120 + i, 110) for i in range(20)},
+        bounds=None,
+    )
+    idxs = list(range(20))
+    ref = build_clip_canvas(tr, idxs, frames, 128)
+    got = build_clip_canvas_np(tr, idxs, frames, 128)
+    assert got.rects == ref.rects
+    assert got.sizes == ref.sizes
+    assert got.pads == ref.pads
+    np.testing.assert_array_equal(got.crops, ref.crops)
+
+
 def test_looks_mosaic_np_matches_reference_without_torch():
     from tpu.pipeline import _looks_mosaic_np
 

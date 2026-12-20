@@ -84,16 +84,133 @@ def test_cli_smart_remux_flag() -> None:
     p = build_parser()
     a1 = p.parse_args(["restore", "in.mp4"])
     assert a1.smart_remux is True
+    assert a1.scan_mode == "all-first"
     assert a1.scan_workers == 0
     assert a1.scan_window_s == 120.0
     assert a1.lookahead_windows == 2
     a2 = p.parse_args(
-        ["restore", "in.mp4", "--no-smart-remux", "--scan-workers", "3", "--scan-window-s", "90", "--lookahead-windows", "3"]
+        [
+            "restore", "in.mp4", "--no-smart-remux", "--scan-mode", "windowed",
+            "--scan-workers", "3", "--scan-window-s", "90", "--lookahead-windows", "3",
+        ]
     )
     assert a2.smart_remux is False
+    assert a2.scan_mode == "windowed"
     assert a2.scan_workers == 3
     assert a2.scan_window_s == 90.0
     assert a2.lookahead_windows == 3
+
+
+def test_slice_scan_for_segments_isolation() -> None:
+    from tpu.pipeline import _slice_scan_for_segments
+    from tpu.smart_remux import GopSegment
+
+    segs = [
+        GopSegment("clean", 0, 1, 0, 30),
+        GopSegment("dirty", 1, 2, 30, 60),
+        GopSegment("dirty", 2, 3, 60, 90),
+    ]
+    dets = {10: ["a"], 29: ["edge1"], 30: ["d1"], 59: ["edge2"], 60: ["d2"], 89: ["d3"]}
+    cuts = {5, 29, 35, 59, 70}
+    sd, sc = _slice_scan_for_segments(segs, dets, cuts, stride=2)
+    assert 0 not in sd and 0 not in sc
+    assert sd[1] == {29: ["edge1"], 30: ["d1"], 59: ["edge2"]}
+    assert sd[2] == {59: ["edge2"], 60: ["d2"], 89: ["d3"]}
+    assert sc[1] == {29, 35, 59}
+    assert sc[2] == {59, 70}
+    # Mutating one segment's dict does not affect another
+    sd[1].pop(59)
+    assert 59 in sd[2]
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+def test_smart_remux_all_first_reuses_cache_and_skips_clean(tmp_path: Path, monkeypatch) -> None:
+    """Verify default all-first mode uses fast_scan_mosaics, skips clean stream-copy without LTX, and never re-scans 100% dirty."""
+    from tpu.detector_jax import Detection
+    from tpu.pipeline import TpuConfig, restore_video
+
+    src = tmp_path / "all_first_src.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-nostdin", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=30:duration=3",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+            "-c:v", "libx264", "-profile:v", "main", "-pix_fmt", "yuv420p",
+            "-g", "30", "-keyint_min", "30", "-sc_threshold", "0", "-bf", "0",
+            "-c:a", "aac", "-b:a", "64k",
+            str(src),
+        ],
+        check=True,
+    )
+    monkeypatch.setattr("tpu.pipeline.ensure_weights", lambda wdir, model, **kw: (tmp_path, "ltx-v1.1"))
+    monkeypatch.setattr("tpu.pipeline.detect_tpu", lambda: type("Info", (), {"summary": "MockTPU", "is_tpu": False, "backend": "cpu"})())
+    monkeypatch.setattr("tpu.pipeline.preferred_compute_dtype", lambda info=None: np.float32)
+
+    class _CleanDet:
+        resolution = 64
+        batch_size = 16
+        backend_used = "jax"
+
+        def detect_resized_u8(self, batch_u8, n, orig_hw):
+            return [[] for _ in range(n)]
+
+        def detect_frames(self, frames_bgr, batch_size=32):
+            raise AssertionError("detect_frames must never be called in smart-remux all-first mode")
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("LTX/VSR should not be loaded for a 0% dirty video")
+
+    monkeypatch.setattr("tpu.pipeline.JaxLtxRestorer", _boom)
+    monkeypatch.setattr("tpu.pipeline.JaxVideoRestorer", _boom)
+
+    clean_out = tmp_path / "clean_out.mp4"
+    res_clean = restore_video(
+        src,
+        clean_out,
+        weights_dir=tmp_path,
+        config=TpuConfig(model="kiyo-ltx-v1.1", warm=False, smart_remux=True, scan_mode="all-first"),
+        detector=_CleanDet(),
+    )
+    assert clean_out.is_file() and res_clean.frames == 90 and res_clean.frames_touched == 0
+
+    # 100% dirty video: must reuse Stage-1 cached detections (never call detect_frames) and run with tpu_lock=None
+    seen_locks = []
+    orig_restore = __import__("tpu.pipeline", fromlist=["_restore_dirty_segment_decoupled"])._restore_dirty_segment_decoupled
+
+    def _spy_restore(*args, **kwargs):
+        seen_locks.append(kwargs.get("tpu_lock"))
+        return orig_restore(*args, **kwargs)
+
+    monkeypatch.setattr("tpu.pipeline._restore_dirty_segment_decoupled", _spy_restore)
+
+    class _DirtyDet:
+        resolution = 64
+        batch_size = 16
+        backend_used = "jax"
+
+        def detect_resized_u8(self, batch_u8, n, orig_hw):
+            return [[Detection(box=(10, 10, 80, 80), score=0.95, label=0, mask=None)] for _ in range(n)]
+
+        def detect_frames(self, frames_bgr, batch_size=32):
+            raise AssertionError("100% dirty video must reuse Stage-1 detections instead of re-scanning")
+
+    class _DummyLtx:
+        canvas = 512
+
+        def restore_clip(self, tr, sp, cc, lead=None):
+            return cc.crops.copy()
+
+    dirty_out = tmp_path / "dirty_out.mp4"
+    res_dirty = restore_video(
+        src,
+        dirty_out,
+        weights_dir=tmp_path,
+        config=TpuConfig(model="kiyo-ltx-v1.1", warm=False, smart_remux=True, scan_mode="all-first", ltx_min_size=0.0),
+        detector=_DirtyDet(),
+        ltx_restorer=_DummyLtx(),
+    )
+    assert dirty_out.is_file() and res_dirty.frames == 90 and res_dirty.n_tracks >= 1
+    assert seen_locks and all(lk is None for lk in seen_locks)
 
 
 def test_partition_gop_windows_folds_short_tail() -> None:
