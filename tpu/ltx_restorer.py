@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 
@@ -190,6 +190,22 @@ def _denoise_core(
     return _unpatchify_latent_ndhwc(latent, f_lat, h_lat, w_lat)
 
 
+@dataclass
+class _EncodedCanvas:
+    ref_latent: jax.Array
+    n: int
+    valid_f: int
+    f_lat: int
+    lead_f_lat: int
+    h_lat: int
+    w_lat: int
+    c: int
+    m: int
+    w: int
+    h: int
+    t0: float
+
+
 class JaxLtxRestorer:
     """Drop-in TPU/JAX replacement for ``kukkiri.ltx.LtxRestorer``.
 
@@ -300,13 +316,12 @@ class JaxLtxRestorer:
     def restore_clip(self, tr, sp, cc, lead=None) -> np.ndarray:
         return self.restore_canvas(cc.crops, lead)
 
-    def restore_canvas(self, crops: np.ndarray, lead: np.ndarray | None = None) -> np.ndarray:
-        """Restore a BGR uint8 clip ``(N, H, W, 3)`` using LTX-2.5 on TPU.
+    def encode_canvas_async(self, crops: np.ndarray) -> _EncodedCanvas:
+        """Enqueue H2D transfer + causal VAE encode of raw ``crops`` on TPU without waiting for lead or host sync.
 
-        The transformer and the strictly causal 3D VAE encoder both reuse static
-        buckets (trailing padding cannot affect earlier causal latents). The
-        noncausal decoder still receives exactly ``min_m`` frames so real frames
-        stay numerically identical to upstream.
+        Because ``ref_latent`` depends only on the raw input clip (never on the previous
+        clip's restored seam lead), callers can invoke this immediately after launching the
+        previous clip's decode so H2D, D2H, and CPU ``lead_canvas_np`` overlap behind TPU VAE encode.
         """
         t0 = time.time()
         x_bgr = np.ascontiguousarray(crops, dtype=np.uint8)
@@ -330,43 +345,72 @@ class JaxLtxRestorer:
         valid_f = (min_m - 1) // SCALE_T + 1
         f_lat = (m - 1) // SCALE_T + 1
         enc_latent = self.vae.encode_bgr_u8(x_bgr[None], temporal_tile_frames=self.vae_tile_frames)
-        b, _, h_lat, w_lat, c = enc_latent.shape
-        if enc_latent.shape[1] > valid_f:
-            # Causal encoder guarantees [:valid_f] matches encoding at min_m exactly.
-            ref_latent = enc_latent[:, :valid_f]
-        else:
-            ref_latent = enc_latent
+        _, _, h_lat, w_lat, c = enc_latent.shape
+        ref_latent = enc_latent[:, :valid_f] if enc_latent.shape[1] > valid_f else enc_latent
         if f_lat > valid_f:
             ref_latent = jnp.pad(ref_latent, ((0, 0), (0, f_lat - valid_f), (0, 0), (0, 0), (0, 0)))
         lead_f_lat = min((LEAD - 1) // SCALE_T + 1, f_lat)
+        return _EncodedCanvas(
+            ref_latent=ref_latent,
+            n=n,
+            valid_f=valid_f,
+            f_lat=f_lat,
+            lead_f_lat=lead_f_lat,
+            h_lat=h_lat,
+            w_lat=w_lat,
+            c=c,
+            m=m,
+            w=w,
+            h=h,
+            t0=t0,
+        )
 
+    def denoise_decode_async(self, encoded: _EncodedCanvas, lead: np.ndarray | None = None):
+        """Enqueue optional lead VAE encode + 2-step DiT denoise + VAE decode without blocking host."""
+        b = int(encoded.ref_latent.shape[0])
         if lead is not None:
             y_bgr = np.ascontiguousarray(lead, dtype=np.uint8)
             lead_latent = self.vae.encode_bgr_u8(y_bgr[None])
-            if lead_latent.shape[1] > lead_f_lat:
-                lead_latent = lead_latent[:, :lead_f_lat]
+            if lead_latent.shape[1] > encoded.lead_f_lat:
+                lead_latent = lead_latent[:, : encoded.lead_f_lat]
             lead_strength = self._lead_strength_active
         else:
-            zkey = (b, lead_f_lat, h_lat, w_lat, c)
+            zkey = (b, encoded.lead_f_lat, encoded.h_lat, encoded.w_lat, encoded.c)
             lead_latent = self._zero_lead_cache.get(zkey)
             if lead_latent is None:
                 lead_latent = jnp.zeros(zkey, dtype=self.dtype)
                 self._zero_lead_cache[zkey] = lead_latent
             lead_strength = self._lead_strength_zero
 
-        valid_tokens = np.int32(valid_f * h_lat * w_lat)
-        denoised = self._denoise(ref_latent, lead_latent, lead_strength, valid_tokens)
-        out_latent = denoised if getattr(self.vae.cfg, "causal_decoder", False) else denoised[:, :valid_f]
+        valid_tokens = np.int32(encoded.valid_f * encoded.h_lat * encoded.w_lat)
+        denoised = self._denoise(encoded.ref_latent, lead_latent, lead_strength, valid_tokens)
+        out_latent = denoised if getattr(self.vae.cfg, "causal_decoder", False) else denoised[:, : encoded.valid_f]
 
         tile_lat = max(3, (self.vae_tile_frames + 7) // 8) if self.vae_tile_frames > 0 else 0
-        out_bgr_full, is_finite = self.vae.decode_bgr_u8(out_latent, temporal_tile_latents=tile_lat)
+        dec_handle = self.vae.decode_bgr_u8_async(out_latent, temporal_tile_latents=tile_lat)
+        return (dec_handle, encoded.n, encoded.m, encoded.w, encoded.h, encoded.t0)
 
+    def finish_restore_async(self, pending) -> np.ndarray:
+        """Complete an async restore handle from ``denoise_decode_async`` into a C-contiguous BGR clip."""
+        dec_handle, n, m, w, h, t0 = pending
+        out_bgr_full, is_finite = self.vae.finish_decode_bgr_u8(dec_handle)
         if not is_finite:
             raise RuntimeError("TPU kiyo-ltx produced non-finite (NaN/Inf) values")
-
         out_bgr = np.ascontiguousarray(out_bgr_full[0, :n])
         logger.debug("TPU LTX clip %d frames (bucket %d, %dx%d): %.2f s", n, m, w, h, time.time() - t0)
         return out_bgr
+
+    def restore_canvas(self, crops: np.ndarray, lead: np.ndarray | None = None) -> np.ndarray:
+        """Restore a BGR uint8 clip ``(N, H, W, 3)`` using LTX-2.5 on TPU.
+
+        The transformer and the strictly causal 3D VAE encoder both reuse static
+        buckets (trailing padding cannot affect earlier causal latents). The
+        noncausal decoder still receives exactly ``min_m`` frames so real frames
+        stay numerically identical to upstream.
+        """
+        enc = self.encode_canvas_async(crops)
+        pending = self.denoise_decode_async(enc, lead)
+        return self.finish_restore_async(pending)
 
 
 def precompile_ltx_denoise(
