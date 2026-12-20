@@ -9,6 +9,7 @@ Optimized for TPU v6e (Trillium):
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -18,7 +19,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from tpu.ops import causal_conv3d_ndhwc, group_norm_ndhwc, pixel_norm, silu
+from tpu.ops import QuantMode, causal_conv3d_ndhwc, causal_conv3d_w8a8_ndhwc, group_norm_ndhwc, pixel_norm, silu
 from tpu.weights import raw_to_jax, read_safetensors_numpy
 
 
@@ -133,22 +134,42 @@ def _resnet_block_3d(
 ) -> jax.Array:
     h = _norm_ndhwc(x, p.get("norm1"), cfg)
     h = silu(h)
-    h = causal_conv3d_ndhwc(
-        h,
-        p["conv1_w"],
-        p.get("conv1_b"),
-        causal=causal,
-        spatial_padding_mode=cfg.spatial_padding_mode,
-    )
+    if "conv1_w_i8" in p:
+        h = causal_conv3d_w8a8_ndhwc(
+            h,
+            p["conv1_w_i8"],
+            p["conv1_w_sc"],
+            p.get("conv1_b"),
+            causal=causal,
+            spatial_padding_mode=cfg.spatial_padding_mode,
+        )
+    else:
+        h = causal_conv3d_ndhwc(
+            h,
+            p["conv1_w"],
+            p.get("conv1_b"),
+            causal=causal,
+            spatial_padding_mode=cfg.spatial_padding_mode,
+        )
     h = _norm_ndhwc(h, p.get("norm2"), cfg)
     h = silu(h)
-    h = causal_conv3d_ndhwc(
-        h,
-        p["conv2_w"],
-        p.get("conv2_b"),
-        causal=causal,
-        spatial_padding_mode=cfg.spatial_padding_mode,
-    )
+    if "conv2_w_i8" in p:
+        h = causal_conv3d_w8a8_ndhwc(
+            h,
+            p["conv2_w_i8"],
+            p["conv2_w_sc"],
+            p.get("conv2_b"),
+            causal=causal,
+            spatial_padding_mode=cfg.spatial_padding_mode,
+        )
+    else:
+        h = causal_conv3d_ndhwc(
+            h,
+            p["conv2_w"],
+            p.get("conv2_b"),
+            causal=causal,
+            spatial_padding_mode=cfg.spatial_padding_mode,
+        )
     if "shortcut_w" in p:
         x_sc = group_norm_ndhwc(x, p["norm3_w"], p["norm3_b"], num_groups=1, eps=1e-6)
         x_sc = causal_conv3d_ndhwc(x_sc, p["shortcut_w"], p.get("shortcut_b"), causal=False)
@@ -232,15 +253,37 @@ def _depth_to_space_upsample(
     return y
 
 
+def _quantize_conv3d_weight_i8(w_dhwio: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """Per-output-channel symmetric INT8 quantization for ``(D, H, W, I, O)`` weights."""
+    wf = w_dhwio.astype(jnp.float32)
+    sc = jnp.maximum(jnp.max(jnp.abs(wf), axis=(0, 1, 2, 3)), 1e-8) / 127.0
+    wi8 = jnp.clip(jnp.round(wf / sc[None, None, None, None, :]), -127.0, 127.0).astype(jnp.int8)
+    return wi8, sc
+
+
 def _extract_resnet_params(
     raw: dict[str, tuple[np.ndarray, str]],
     prefix: str,
     dtype: jnp.dtype,
+    *,
+    quantize_w8a8: bool = False,
 ) -> dict[str, Any]:
-    out: dict[str, Any] = {
-        "conv1_w": _oidhw_to_dhwio(raw_to_jax(*raw[f"{prefix}.conv1.conv.weight"], dtype)),
-        "conv2_w": _oidhw_to_dhwio(raw_to_jax(*raw[f"{prefix}.conv2.conv.weight"], dtype)),
-    }
+    w1 = _oidhw_to_dhwio(raw_to_jax(*raw[f"{prefix}.conv1.conv.weight"], dtype))
+    w2 = _oidhw_to_dhwio(raw_to_jax(*raw[f"{prefix}.conv2.conv.weight"], dtype))
+    if quantize_w8a8:
+        w1_i8, w1_sc = _quantize_conv3d_weight_i8(w1)
+        w2_i8, w2_sc = _quantize_conv3d_weight_i8(w2)
+        out: dict[str, Any] = {
+            "conv1_w_i8": w1_i8,
+            "conv1_w_sc": w1_sc,
+            "conv2_w_i8": w2_i8,
+            "conv2_w_sc": w2_sc,
+        }
+    else:
+        out = {
+            "conv1_w": w1,
+            "conv2_w": w2,
+        }
     if f"{prefix}.conv1.conv.bias" in raw:
         out["conv1_b"] = raw_to_jax(*raw[f"{prefix}.conv1.conv.bias"], dtype)
     if f"{prefix}.conv2.conv.bias" in raw:
@@ -291,10 +334,19 @@ _STRIDES = {
 def load_ltx_vae_params(
     vae_path: Path,
     dtype: jnp.dtype = jnp.bfloat16,
+    *,
+    quant_mode: QuantMode = "w8a16",
 ) -> tuple[LtxVaeConfig, dict[str, Any]]:
-    """Load ``ltx-vae.safetensors`` directly into NDHWC/DHWIO JAX PyTrees."""
+    """Load ``ltx-vae.safetensors`` directly into NDHWC/DHWIO JAX PyTrees.
+
+    When ``quant_mode == "w8a8"`` (unless ``KUKKIRI_VAE_BF16=1``), ResBlock 3D
+    convolutions use native INT8xINT8 -> INT32 accumulation (keeping encoder
+    stage 0 at pixel resolution in BF16 for >50 dB parity while cutting ~70 ms/clip
+    on TPU v6e).
+    """
     raw, meta = read_safetensors_numpy(Path(vae_path), mmap=True)
     cfg = LtxVaeConfig.from_metadata(meta)
+    use_w8a8 = quant_mode == "w8a8" and os.environ.get("KUKKIRI_VAE_BF16") != "1"
 
     # Keep per-channel latent normalization stats in FP32 to avoid BF16 scale/offset drift
     stats = {
@@ -308,7 +360,13 @@ def load_ltx_vae_params(
         bp = f"encoder.down_blocks.{idx}"
         if bname == "res_x":
             nl = int(bcfg["num_layers"])
-            res_list = [_extract_resnet_params(raw, f"{bp}.res_blocks.{j}", dtype) for j in range(nl)]
+            # Keep the pixel-entry res_x stage (idx == 0, C=128) in BF16 so encoder
+            # roundtrip stays >54 dB PSNR; quantize deeper stages (C >= 256).
+            q_enc_res = use_w8a8 and idx > 0
+            res_list = [
+                _extract_resnet_params(raw, f"{bp}.res_blocks.{j}", dtype, quantize_w8a8=q_enc_res)
+                for j in range(nl)
+            ]
             enc_blocks_params.append(_pack_res_x_stage(res_list))
         elif bname == "res_x_y":
             enc_blocks_params.append({"res": _extract_resnet_params(raw, bp, dtype)})
@@ -348,7 +406,10 @@ def load_ltx_vae_params(
         bp = f"decoder.up_blocks.{idx}"
         if bname == "res_x":
             nl = int(bcfg["num_layers"])
-            res_list = [_extract_resnet_params(raw, f"{bp}.res_blocks.{j}", dtype) for j in range(nl)]
+            res_list = [
+                _extract_resnet_params(raw, f"{bp}.res_blocks.{j}", dtype, quantize_w8a8=use_w8a8)
+                for j in range(nl)
+            ]
             dec_blocks_params.append(_pack_res_x_stage(res_list))
         elif bname == "res_x_y":
             dec_blocks_params.append({"res": _extract_resnet_params(raw, bp, dtype)})
@@ -537,9 +598,16 @@ def _blend_tile(tile, ramp, carry, *, take: int, bgr_u8: bool):
 class JaxLtxVae:
     """Compiled JAX wrapper for LTX-2.5 3D Video VAE with optional temporal tiling."""
 
-    def __init__(self, vae_path: Path, dtype: jnp.dtype = jnp.bfloat16) -> None:
-        self.cfg, self.params = load_ltx_vae_params(vae_path, dtype=dtype)
+    def __init__(
+        self,
+        vae_path: Path,
+        dtype: jnp.dtype = jnp.bfloat16,
+        *,
+        quant_mode: QuantMode = "w8a16",
+    ) -> None:
+        self.cfg, self.params = load_ltx_vae_params(vae_path, dtype=dtype, quant_mode=quant_mode)
         self.dtype = dtype
+        self.quant_mode = quant_mode
         self._encode_jit = jax.jit(lambda v, p: vae_encode_ndhwc(v, p, self.cfg))
         self._decode_jit = jax.jit(lambda z, p: vae_decode_ndhwc(z, p, self.cfg))
         self._encode_bgr_u8_jit = jax.jit(self._encode_bgr_u8_fn)

@@ -559,8 +559,8 @@ def _choose_scan_workers(gop_index: GopIndex, scan_workers: int = 0) -> int:
     if n_gops < 8 or gop_index.total_frames < 1200:
         return 1
     cpus = os.cpu_count() or 4
-    # On 44-96 vCPU TPU VMs: 4-6 parallel FFmpeg 384x384 decoders saturate CPU and keep TPU RF-DETR fed.
-    auto = min(6, max(1, cpus // 8))
+    # On 44-96 vCPU TPU VMs: 8 parallel FFmpeg 384x384 decoders saturate CPU and keep TPU RF-DETR fed.
+    auto = min(8, max(1, cpus // 5))
     return min(auto, max(1, n_gops // 4))
 
 

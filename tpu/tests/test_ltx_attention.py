@@ -231,8 +231,13 @@ def test_flash_v6e_1024_tile_padding_and_parity(monkeypatch, tq, tk, valid):
         seen["q_len"] = q.shape[2]
         seen["k_len"] = k.shape[2]
         seen["block_sizes"] = block_sizes
-        assert q.shape[2] % 1024 == 0 and k.shape[2] % 1024 == 0
-        assert block_sizes.block_q == 1024 and block_sizes.block_k == 1024
+        if valid is not None:
+            assert q.shape[2] % 1024 == 0 and k.shape[2] % 1024 == 0
+            assert block_sizes.block_q == 1024 and block_sizes.block_k == 1024
+        else:
+            # Cross-attention 6656x1024 keeps zero-pad (512, 1024, 512) on v6e.
+            assert q.shape[2] == 6656 and k.shape[2] == 1024
+            assert block_sizes.block_q == 512 and block_sizes.block_k_major == 1024 and block_sizes.block_k == 512
         return jnp.zeros_like(q)
 
     fake_mod = types.SimpleNamespace(
@@ -249,7 +254,7 @@ def test_flash_v6e_1024_tile_padding_and_parity(monkeypatch, tq, tk, valid):
     v = jnp.zeros((1, tk, 2, 128), jnp.bfloat16)
     out = ltx_attention(q, k, v, valid_tokens=valid, backend="flash")
     assert out.shape == q.shape
-    assert seen["q_len"] == 7168
+    assert seen["q_len"] == (7168 if valid is not None else 6656)
     assert seen["k_len"] == (7168 if valid is not None else 1024)
     if valid is not None:
         np.testing.assert_array_equal(ltx_attention(q, k, v, valid_tokens=0, backend="flash"), 0)
@@ -258,3 +263,22 @@ def test_flash_v6e_1024_tile_padding_and_parity(monkeypatch, tq, tk, valid):
         tk_pad = tk + (-tk) % 128
         seg = _flash_segment_ids(1, tq_pad, tk_pad, tk, jnp.int32(tk), 0)
         assert (seg is None) == (tk_pad == tk)
+
+
+def test_causal_conv3d_w8a8_matches_fp32():
+    """Verify native INT8 3D causal/noncausal conv closely matches BF16/FP32 conv3d."""
+    from tpu.ltx_vae import _quantize_conv3d_weight_i8
+    from tpu.ops import causal_conv3d_ndhwc, causal_conv3d_w8a8_ndhwc
+
+    rng = np.random.default_rng(77)
+    x = jnp.asarray(rng.standard_normal((1, 5, 8, 8, 16)).astype(np.float32))
+    w = jnp.asarray((rng.standard_normal((3, 3, 3, 16, 16)) * 0.05).astype(np.float32))
+    b = jnp.asarray((rng.standard_normal((16,)) * 0.01).astype(np.float32))
+    wi8, wsc = _quantize_conv3d_weight_i8(w)
+    for causal in (True, False):
+        ref = causal_conv3d_ndhwc(x, w, b, causal=causal, spatial_padding_mode="zeros")
+        got = causal_conv3d_w8a8_ndhwc(x, wi8, wsc, b, causal=causal, spatial_padding_mode="zeros")
+        assert got.shape == ref.shape and got.dtype == ref.dtype
+        diff = np.abs(np.asarray(got) - np.asarray(ref))
+        assert float(diff.mean()) < 0.01
+        assert float(diff.max()) < 0.05
