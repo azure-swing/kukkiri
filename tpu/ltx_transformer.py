@@ -228,7 +228,12 @@ def apply_rope(
     rope_type: str,
     heads: int,
 ) -> jax.Array:
-    """Apply rotary embedding to ``x`` of shape ``(B, T, inner_dim)`` in FP32, casting back to ``x.dtype``."""
+    """Apply rotary embedding to ``x`` of shape ``(B, T, inner_dim)`` in FP32, casting back to ``x.dtype``.
+
+    For split RoPE with ``head_dim == 128`` on TPU, we keep the trailing lane
+    dimension at full 128 width via rotate-half multiplication instead of
+    reshaping to ``(..., 2, 64)``, avoiding 64-lane sub-tile padding on MXU/VPU.
+    """
     b, t, d = x.shape
     orig_dtype = x.dtype
     # The target and IC-LoRA reference share coordinates. Broadcast a single
@@ -239,7 +244,14 @@ def apply_rope(
     sin_f32 = sin.astype(jnp.float32)[:, None]
     if rope_type == "split":
         hd = d // heads
-        xh = x_f32.reshape(b, -1, length, heads, 2, hd // 2)
+        half = hd // 2
+        if hd >= 128:
+            xh = x_f32.reshape(b, -1, length, heads, hd)
+            c_full = jnp.concatenate([cos_f32, cos_f32], axis=-1)
+            s_full = jnp.concatenate([sin_f32, sin_f32], axis=-1)
+            x_rot = jnp.concatenate([-xh[..., half:], xh[..., :half]], axis=-1)
+            return (xh * c_full + x_rot * s_full).reshape(b, t, d).astype(orig_dtype)
+        xh = x_f32.reshape(b, -1, length, heads, 2, half)
         x1 = xh[..., 0, :]
         x2 = xh[..., 1, :]
         o1 = x1 * cos_f32 - x2 * sin_f32
