@@ -26,7 +26,15 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from tpu.ltx_attention import AttentionBackend, flash_attention_bhtd, ltx_attention, prepare_flash_state
+from tpu.ltx_attention import (
+    AttentionBackend,
+    flash_attention_bhtd,
+    flash_attention_prepadded,
+    ltx_attention,
+    pallas_q_norm_bhtd,
+    pallas_qkv_norm_rope_pad,
+    prepare_flash_state,
+)
 from tpu.ops import (
     QuantMode,
     gelu_tanh,
@@ -372,6 +380,27 @@ def _prepare_rope_bhtd(
     return cos_h, sin_h
 
 
+def _prepare_rope_cs_bthd(
+    pe: tuple[jax.Array, jax.Array],
+    seq_len: int,
+    dtype: jnp.dtype,
+    rope_type: str,
+    head_dim: int,
+    *,
+    use_bf16: bool = True,
+) -> jax.Array | None:
+    """Hoist packed, pre-mirrored ``(B, T, H, 128)`` ``[cos, sin]`` for Pallas QKV+Norm+RoPE+Pad."""
+    if rope_type != "split" or head_dim != 128:
+        return None
+    cos, sin = pe  # (B, L, H, 64)
+    rope_dtype = dtype if use_bf16 else jnp.float32
+    cs = jnp.concatenate([cos.astype(rope_dtype), sin.astype(rope_dtype)], axis=-1)
+    reps = seq_len // cs.shape[1]
+    if reps > 1:
+        cs = jnp.concatenate([cs] * reps, axis=1)
+    return cs
+
+
 def _apply_rope_bhtd(
     x_bhtd: jax.Array,
     ch: jax.Array,
@@ -401,6 +430,7 @@ def _attention_block(
     valid_tokens: jax.Array | None = None,
     backend: AttentionBackend = "auto",
     rope_bhtd: tuple[jax.Array, jax.Array] | None = None,
+    rope_cs_bthd: jax.Array | None = None,
     flash_state=None,
 ) -> jax.Array:
     ctx = x if context is None else context
@@ -419,27 +449,53 @@ def _attention_block(
         if x_quant_count >= 2:
             x_prequant = quantize_activations_i8(x)
 
-    if context is None and "to_qkv" in p:
+    use_pallas_qkv = (
+        flash_state is not None
+        and jax.default_backend() == "tpu"
+        and head_dim == 128
+        and heads % 8 == 0
+        and t % 128 == 0
+        and os.environ.get("KUKKIRI_PALLAS_QKV") != "0"
+    )
+    if use_pallas_qkv and context is None and "to_qkv" in p and rope_cs_bthd is not None and (t + flash_state[0]) % 128 == 0:
         qkv = _qlinear(x, p["to_qkv"], quant_mode, prequant=x_prequant)
-        q, k, v = jnp.split(qkv, 3, axis=-1)
-    elif "cached_kv" in p:
+        qh, kh, vh = pallas_qkv_norm_rope_pad(
+            qkv,
+            p["q_norm"],
+            p["k_norm"],
+            rope_cs_bthd,
+            t + flash_state[0],
+            heads=heads,
+            norm_eps=norm_eps,
+            fp32_rope=True,
+        )
+        out_bhtd = flash_attention_prepadded(qh, kh, vh, t, flash_state)
+    elif use_pallas_qkv and "cached_kv" in p and flash_state[0] == 0 and flash_state[1] == 0:
         q = _qlinear(x, p["to_q"], quant_mode, prequant=x_prequant)
-        k, v = p["cached_kv"]
-    elif "to_kv" in p:
-        q = _qlinear(x, p["to_q"], quant_mode, prequant=x_prequant)
-        kv = _qlinear(ctx, p["to_kv"], quant_mode)
-        k, v = jnp.split(kv, 2, axis=-1)
-    else:
-        q = _qlinear(x, p["to_q"], quant_mode, prequant=x_prequant)
-        ctx_prequant = x_prequant if context is None else None
-        k = _qlinear(ctx, p["to_k"], quant_mode, prequant=ctx_prequant)
-        v = _qlinear(ctx, p["to_v"], quant_mode, prequant=ctx_prequant)
+        qh = pallas_q_norm_bhtd(q, p["q_norm"], heads=heads, norm_eps=norm_eps)
+        kh, vh = p["cached_kv"]
+        out_bhtd = flash_attention_prepadded(qh, kh, vh, t, flash_state)
+    elif flash_state is not None:
+        if context is None and "to_qkv" in p:
+            qkv = _qlinear(x, p["to_qkv"], quant_mode, prequant=x_prequant)
+            q, k, v = jnp.split(qkv, 3, axis=-1)
+        elif "cached_kv" in p:
+            q = _qlinear(x, p["to_q"], quant_mode, prequant=x_prequant)
+            k, v = p["cached_kv"]
+        elif "to_kv" in p:
+            q = _qlinear(x, p["to_q"], quant_mode, prequant=x_prequant)
+            kv = _qlinear(ctx, p["to_kv"], quant_mode)
+            k, v = jnp.split(kv, 2, axis=-1)
+        else:
+            q = _qlinear(x, p["to_q"], quant_mode, prequant=x_prequant)
+            ctx_prequant = x_prequant if context is None else None
+            k = _qlinear(ctx, p["to_k"], quant_mode, prequant=ctx_prequant)
+            v = _qlinear(ctx, p["to_v"], quant_mode, prequant=ctx_prequant)
 
-    q = rms_norm(q, p["q_norm"], eps=norm_eps)
-    if "cached_kv" not in p:
-        k = rms_norm(k, p["k_norm"], eps=norm_eps)
+        q = rms_norm(q, p["q_norm"], eps=norm_eps)
+        if "cached_kv" not in p:
+            k = rms_norm(k, p["k_norm"], eps=norm_eps)
 
-    if flash_state is not None:
         qh = jnp.swapaxes(q.reshape(b, t, heads, head_dim), 1, 2)
         if "cached_kv" in p and k.ndim == 4:
             kh, vh = k, v
@@ -457,6 +513,10 @@ def _attention_block(
                 qh = jnp.swapaxes(q.reshape(b, t, heads, head_dim), 1, 2)
                 kh = jnp.swapaxes(k.reshape(b, k.shape[1], heads, head_dim), 1, 2)
         out_bhtd = flash_attention_bhtd(qh, kh, vh, t, flash_state)
+    else:
+        out_bhtd = None
+
+    if out_bhtd is not None:
         if "to_gate_logits" in p:
             gate_logits = _qlinear(x, p["to_gate_logits"], quant_mode, prequant=x_prequant)  # (B, T, H)
             gates = 2.0 * jax.nn.sigmoid(gate_logits.astype(jnp.float32)).astype(out_bhtd.dtype)
@@ -479,20 +539,40 @@ def _attention_block(
             )
         out = jnp.swapaxes(out_bhtd, 1, 2).reshape(b, t, inner_dim)
         return _qlinear(out, p["to_out"], quant_mode)
+
+    if context is None and "to_qkv" in p:
+        qkv = _qlinear(x, p["to_qkv"], quant_mode, prequant=x_prequant)
+        q, k, v = jnp.split(qkv, 3, axis=-1)
+    elif "cached_kv" in p:
+        q = _qlinear(x, p["to_q"], quant_mode, prequant=x_prequant)
+        k, v = p["cached_kv"]
+    elif "to_kv" in p:
+        q = _qlinear(x, p["to_q"], quant_mode, prequant=x_prequant)
+        kv = _qlinear(ctx, p["to_kv"], quant_mode)
+        k, v = jnp.split(kv, 2, axis=-1)
     else:
-        if pe is not None:
-            q = apply_rope(q, pe[0], pe[1], rope_type, heads)
-            k = apply_rope(k, pe[0], pe[1], rope_type, heads)
+        q = _qlinear(x, p["to_q"], quant_mode, prequant=x_prequant)
+        ctx_prequant = x_prequant if context is None else None
+        k = _qlinear(ctx, p["to_k"], quant_mode, prequant=ctx_prequant)
+        v = _qlinear(ctx, p["to_v"], quant_mode, prequant=ctx_prequant)
 
-        qh = q.reshape(b, t, heads, head_dim)
-        if "cached_kv" in p and k.ndim == 4:
-            kh = jnp.swapaxes(k, 1, 2)
-            vh = jnp.swapaxes(v, 1, 2)
-        else:
-            kh = k.reshape(b, k.shape[1], heads, head_dim)
-            vh = v.reshape(b, v.shape[1], heads, head_dim)
+    q = rms_norm(q, p["q_norm"], eps=norm_eps)
+    if "cached_kv" not in p:
+        k = rms_norm(k, p["k_norm"], eps=norm_eps)
 
-        out = ltx_attention(qh, kh, vh, valid_tokens=valid_tokens, backend=backend)
+    if pe is not None:
+        q = apply_rope(q, pe[0], pe[1], rope_type, heads)
+        k = apply_rope(k, pe[0], pe[1], rope_type, heads)
+
+    qh = q.reshape(b, t, heads, head_dim)
+    if "cached_kv" in p and k.ndim == 4:
+        kh = jnp.swapaxes(k, 1, 2)
+        vh = jnp.swapaxes(v, 1, 2)
+    else:
+        kh = k.reshape(b, k.shape[1], heads, head_dim)
+        vh = v.reshape(b, v.shape[1], heads, head_dim)
+
+    out = ltx_attention(qh, kh, vh, valid_tokens=valid_tokens, backend=backend)
 
     if "to_gate_logits" in p:
         gate_logits = _qlinear(x, p["to_gate_logits"], quant_mode, prequant=x_prequant)  # (B, T, H)
@@ -552,6 +632,7 @@ def _transformer_block_forward(
     quant_mode: QuantMode,
     valid_tokens: jax.Array | None,
     rope_bhtd: tuple[jax.Array, jax.Array] | None = None,
+    rope_cs_bthd: jax.Array | None = None,
     self_flash_state=None,
     cross_flash_state=None,
 ) -> jax.Array:
@@ -579,6 +660,7 @@ def _transformer_block_forward(
         valid_tokens=valid_tokens,
         backend=cfg.attention_backend,
         rope_bhtd=rope_bhtd,
+        rope_cs_bthd=rope_cs_bthd,
         flash_state=self_flash_state,
     )
     x = x + msa_out * gate_msa
@@ -697,9 +779,24 @@ def ltx_video_forward(
         b, t, ctx.shape[1], valid_tokens=None, head_dim=cfg.attention_head_dim, backend=cfg.attention_backend
     )
     use_bf16_rope = jax.default_backend() == "tpu" and os.environ.get("KUKKIRI_ROPE_FP32") != "1"
+    use_pallas_qkv = (
+        self_flash_state is not None
+        and jax.default_backend() == "tpu"
+        and cfg.rope_type == "split"
+        and cfg.attention_head_dim == 128
+        and cfg.num_attention_heads % 8 == 0
+        and t % 128 == 0
+        and (t + self_flash_state[0]) % 128 == 0
+        and os.environ.get("KUKKIRI_PALLAS_QKV") != "0"
+    )
+    rope_cs_bthd = (
+        _prepare_rope_cs_bthd(pe, t, dtype, cfg.rope_type, cfg.attention_head_dim, use_bf16=use_bf16_rope)
+        if use_pallas_qkv
+        else None
+    )
     rope_bhtd = (
         _prepare_rope_bhtd(pe, t, dtype, cfg.rope_type, cfg.attention_head_dim, use_bf16=use_bf16_rope)
-        if self_flash_state is not None
+        if (self_flash_state is not None and rope_cs_bthd is None)
         else None
     )
 
@@ -717,6 +814,7 @@ def ltx_video_forward(
             quant_mode=quant_mode,
             valid_tokens=valid_tokens,
             rope_bhtd=rope_bhtd,
+            rope_cs_bthd=rope_cs_bthd,
             self_flash_state=self_flash_state,
             cross_flash_state=cross_flash_state,
         )

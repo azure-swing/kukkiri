@@ -300,3 +300,35 @@ def test_rope_bhtd_mirrored_matches_apply_rope():
     got_h = _apply_rope_bhtd(xh, rope_bhtd[0], rope_bhtd[1], hd // 2)
     got = jnp.swapaxes(got_h, 1, 2).reshape(b, 2 * l, h * hd)
     np.testing.assert_allclose(np.asarray(got), np.asarray(ref), atol=1e-5, rtol=1e-5)
+
+
+def test_pallas_qkv_norm_rope_pad_and_q_norm_match_reference():
+    """Verify Pallas fused QKV+Norm+RoPE+Pad and Cross-Q Norm+Transpose match reference via interpret=True."""
+    from tpu.ltx_attention import pallas_q_norm_bhtd, pallas_qkv_norm_rope_pad
+    from tpu.ltx_transformer import _prepare_rope_cs_bthd
+    from tpu.ops import rms_norm
+
+    rng = np.random.default_rng(91)
+    b, t, t_pad, h, d = 1, 256, 384, 8, 128
+    qkv = jnp.asarray(rng.standard_normal((b, t, 3 * h * d)).astype(np.float32), jnp.bfloat16)
+    q_nw = jnp.asarray(rng.standard_normal((h * d,)).astype(np.float32), jnp.bfloat16)
+    k_nw = jnp.asarray(rng.standard_normal((h * d,)).astype(np.float32), jnp.bfloat16)
+    cos = jnp.asarray(rng.standard_normal((b, t // 2, h, d // 2)).astype(np.float32))
+    sin = jnp.asarray(rng.standard_normal((b, t // 2, h, d // 2)).astype(np.float32))
+
+    q_ref, k_ref, v_ref = jnp.split(qkv, 3, axis=-1)
+    q_normed = rms_norm(q_ref, q_nw, eps=1e-6)
+    k_normed = rms_norm(k_ref, k_nw, eps=1e-6)
+    qh_ref = jnp.pad(jnp.swapaxes(apply_rope(q_normed, cos, sin, "split", h).reshape(b, t, h, d), 1, 2), ((0, 0), (0, 0), (0, t_pad - t), (0, 0)))
+    kh_ref = jnp.pad(jnp.swapaxes(apply_rope(k_normed, cos, sin, "split", h).reshape(b, t, h, d), 1, 2), ((0, 0), (0, 0), (0, t_pad - t), (0, 0)))
+    vh_ref = jnp.pad(jnp.swapaxes(v_ref.reshape(b, t, h, d), 1, 2), ((0, 0), (0, 0), (0, t_pad - t), (0, 0)))
+
+    cs = _prepare_rope_cs_bthd((cos, sin), t, jnp.float32, "split", d, use_bf16=False)
+    qh, kh, vh = pallas_qkv_norm_rope_pad(qkv, q_nw, k_nw, cs, t_pad, heads=h, norm_eps=1e-6, fp32_rope=True, bt=128, interpret=True)
+    np.testing.assert_allclose(np.asarray(qh.astype(jnp.float32)), np.asarray(qh_ref.astype(jnp.float32)), atol=0.02, rtol=0.01)
+    np.testing.assert_allclose(np.asarray(kh.astype(jnp.float32)), np.asarray(kh_ref.astype(jnp.float32)), atol=0.02, rtol=0.01)
+    np.testing.assert_array_equal(np.asarray(vh), np.asarray(vh_ref))
+
+    cq_got = pallas_q_norm_bhtd(q_ref, q_nw, heads=h, norm_eps=1e-6, bt=128, interpret=True)
+    cq_ref = jnp.swapaxes(q_normed.reshape(b, t, h, d), 1, 2)
+    np.testing.assert_allclose(np.asarray(cq_got.astype(jnp.float32)), np.asarray(cq_ref.astype(jnp.float32)), atol=0.02, rtol=0.01)
