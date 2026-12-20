@@ -282,3 +282,21 @@ def test_causal_conv3d_w8a8_matches_fp32():
         diff = np.abs(np.asarray(got) - np.asarray(ref))
         assert float(diff.mean()) < 0.01
         assert float(diff.max()) < 0.05
+
+
+def test_rope_bhtd_mirrored_matches_apply_rope():
+    """Verify hoisted pre-mirrored 2x64 BHTD RoPE matches apply_rope exactly."""
+    from tpu.ltx_transformer import _apply_rope_bhtd, _prepare_rope_bhtd
+
+    rng = np.random.default_rng(88)
+    b, l, h, hd = 1, 16, 4, 128
+    x = jnp.asarray(rng.standard_normal((b, 2 * l, h * hd)).astype(np.float32))
+    cos = jnp.asarray(rng.standard_normal((b, l, h, hd // 2)).astype(np.float32))
+    sin = jnp.asarray(rng.standard_normal((b, l, h, hd // 2)).astype(np.float32))
+    ref = apply_rope(x, cos, sin, "split", h)
+    rope_bhtd = _prepare_rope_bhtd((cos, sin), 2 * l, jnp.float32, "split", hd, use_bf16=False)
+    assert rope_bhtd is not None and rope_bhtd[0].shape == (b, h, 2 * l, hd // 2)
+    xh = jnp.swapaxes(x.reshape(b, 2 * l, h, hd), 1, 2)
+    got_h = _apply_rope_bhtd(xh, rope_bhtd[0], rope_bhtd[1], hd // 2)
+    got = jnp.swapaxes(got_h, 1, 2).reshape(b, 2 * l, h * hd)
+    np.testing.assert_allclose(np.asarray(got), np.asarray(ref), atol=1e-5, rtol=1e-5)

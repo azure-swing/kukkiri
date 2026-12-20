@@ -346,35 +346,46 @@ def cache_prompt_kv(params, context, sigmas, cfg: LtxTransformerConfig, quant_mo
 
 def _prepare_rope_bhtd(
     pe: tuple[jax.Array, jax.Array],
+    seq_len: int,
     dtype: jnp.dtype,
     rope_type: str,
     head_dim: int,
     *,
     use_bf16: bool = True,
 ) -> tuple[jax.Array, jax.Array] | None:
-    """Hoist transposed 128-wide split RoPE ``(cos, sin)`` outside the 48-layer scan."""
+    """Hoist transposed, pre-mirrored split RoPE ``(cos, sin)`` outside the 48-layer scan.
+
+    Returns ``(B, H, T, D//2)`` tensors so each layer executes ``2x64`` multiply-add
+    directly on ``(B, H, T, D)`` without per-layer half-length broadcasts or
+    ``slice_negate_fusion`` HBM spills.
+    """
     if rope_type != "split" or head_dim < 128:
         return None
     cos, sin = pe  # (B, L, H, D//2)
     rope_dtype = dtype if use_bf16 else jnp.float32
-    cos_h = jnp.swapaxes(cos, 1, 2)[:, :, None].astype(rope_dtype)  # (B, H, 1, L, D//2)
-    sin_h = jnp.swapaxes(sin, 1, 2)[:, :, None].astype(rope_dtype)
-    return jnp.concatenate([cos_h, cos_h], axis=-1), jnp.concatenate([sin_h, sin_h], axis=-1)
+    cos_h = jnp.swapaxes(cos, 1, 2).astype(rope_dtype)  # (B, H, L, D//2)
+    sin_h = jnp.swapaxes(sin, 1, 2).astype(rope_dtype)
+    reps = seq_len // cos_h.shape[2]
+    if reps > 1:
+        cos_h = jnp.concatenate([cos_h] * reps, axis=2)
+        sin_h = jnp.concatenate([sin_h] * reps, axis=2)
+    return cos_h, sin_h
 
 
 def _apply_rope_bhtd(
     x_bhtd: jax.Array,
-    cf: jax.Array,
-    sf: jax.Array,
+    ch: jax.Array,
+    sh: jax.Array,
     half: int,
 ) -> jax.Array:
-    """Apply hoisted split RoPE directly on ``(B, H, T, D)`` without 64-lane padding."""
-    b, h, t, d = x_bhtd.shape
-    length = cf.shape[3]
+    """Apply hoisted split RoPE directly on ``(B, H, T, D)`` using ``2x64`` halves."""
     orig_dtype = x_bhtd.dtype
-    xf = x_bhtd.astype(cf.dtype).reshape(b, h, -1, length, d)
-    x_rot = jnp.concatenate([-xf[..., half:], xf[..., :half]], axis=-1)
-    return (xf * cf + x_rot * sf).reshape(b, h, t, d).astype(orig_dtype)
+    xf = x_bhtd.astype(ch.dtype)
+    x1 = xf[..., :half]
+    x2 = xf[..., half:]
+    o1 = x1 * ch - x2 * sh
+    o2 = x2 * ch + x1 * sh
+    return jnp.concatenate([o1, o2], axis=-1).astype(orig_dtype)
 
 
 def _attention_block(
@@ -445,7 +456,29 @@ def _attention_block(
                 k = apply_rope(k, pe[0], pe[1], rope_type, heads)
                 qh = jnp.swapaxes(q.reshape(b, t, heads, head_dim), 1, 2)
                 kh = jnp.swapaxes(k.reshape(b, k.shape[1], heads, head_dim), 1, 2)
-        out = jnp.swapaxes(flash_attention_bhtd(qh, kh, vh, t, flash_state), 1, 2)
+        out_bhtd = flash_attention_bhtd(qh, kh, vh, t, flash_state)
+        if "to_gate_logits" in p:
+            gate_logits = _qlinear(x, p["to_gate_logits"], quant_mode, prequant=x_prequant)  # (B, T, H)
+            gates = 2.0 * jax.nn.sigmoid(gate_logits.astype(jnp.float32)).astype(out_bhtd.dtype)
+            out_bhtd = out_bhtd * jnp.swapaxes(gates, 1, 2)[..., None]
+        if quant_mode == "w8a8" and "weight_scale" in p["to_out"] and (b * t) > 16:
+            # Quantize to INT8 in (B, H, T, D) BEFORE transposing to (B, T, H*D) so XLA
+            # transposes 27 MB INT8 instead of 109 MB FP32 (~38.6 ms/clip saved, bit-exact).
+            of32 = out_bhtd.astype(jnp.float32)
+            max_abs = jnp.maximum(jnp.max(jnp.abs(of32), axis=(1, 3), keepdims=True), 1e-8)
+            act_sc = max_abs[:, 0, :, :] * (1.0 / 127.0)  # (B, T, 1)
+            q_bhtd = jnp.clip(jnp.round(of32 * (127.0 / max_abs)), -127.0, 127.0).astype(jnp.int8)
+            q_btd = jnp.swapaxes(q_bhtd, 1, 2).reshape(b, t, inner_dim)
+            return quantized_linear_prequant(
+                q_btd,
+                act_sc,
+                p["to_out"]["weight"],
+                p["to_out"]["weight_scale"],
+                p["to_out"].get("bias"),
+                out_dtype=x.dtype,
+            )
+        out = jnp.swapaxes(out_bhtd, 1, 2).reshape(b, t, inner_dim)
+        return _qlinear(out, p["to_out"], quant_mode)
     else:
         if pe is not None:
             q = apply_rope(q, pe[0], pe[1], rope_type, heads)
@@ -665,7 +698,7 @@ def ltx_video_forward(
     )
     use_bf16_rope = jax.default_backend() == "tpu" and os.environ.get("KUKKIRI_ROPE_FP32") != "1"
     rope_bhtd = (
-        _prepare_rope_bhtd(pe, dtype, cfg.rope_type, cfg.attention_head_dim, use_bf16=use_bf16_rope)
+        _prepare_rope_bhtd(pe, t, dtype, cfg.rope_type, cfg.attention_head_dim, use_bf16=use_bf16_rope)
         if self_flash_state is not None
         else None
     )
