@@ -29,6 +29,7 @@ from __future__ import annotations
 import logging
 import os
 import queue
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -735,6 +736,7 @@ def fast_scan_mosaics(
     est_scan = max(1, -(-gop_index.total_frames // max(1, stride)))
 
     # Build shard list (1 shard = read src_path directly; W>1 = single 0.5s PyAV split)
+    sdir: Path | None = None
     if workers <= 1:
         shard_specs = [(src_path, 0)]
     else:
@@ -776,29 +778,12 @@ def fast_scan_mosaics(
                 eta = max(0.0, est_scan - done_total[0]) / max(rate, 1e-3)
                 progress(min(100.0, 100.0 * done_total[0] / est_scan), done_total[0], est_scan, eta)
 
-    if workers == 1:
-        shard_results = [
-            _scan_one_shard(
-                shard_specs[0][0],
-                start_frame=shard_specs[0][1],
-                stride=stride,
-                orig_hw=orig_hw,
-                det=det,
-                tpu_lock=tpu_lock,
-                cut_tv=cut_tv,
-                ffmpeg=ffmpeg,
-                dec_threads=dec_threads,
-                flt_threads=flt_threads,
-                on_batch_done=_on_batch,
-            )
-        ]
-    else:
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="tpu-scan") as pool:
-            futs = [
-                pool.submit(
-                    _scan_one_shard,
-                    sp,
-                    start_frame=sf,
+    try:
+        if workers == 1:
+            shard_results = [
+                _scan_one_shard(
+                    shard_specs[0][0],
+                    start_frame=shard_specs[0][1],
                     stride=stride,
                     orig_hw=orig_hw,
                     det=det,
@@ -809,9 +794,30 @@ def fast_scan_mosaics(
                     flt_threads=flt_threads,
                     on_batch_done=_on_batch,
                 )
-                for sp, sf in shard_specs
             ]
-            shard_results = [f.result() for f in futs]
+        else:
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="tpu-scan") as pool:
+                futs = [
+                    pool.submit(
+                        _scan_one_shard,
+                        sp,
+                        start_frame=sf,
+                        stride=stride,
+                        orig_hw=orig_hw,
+                        det=det,
+                        tpu_lock=tpu_lock,
+                        cut_tv=cut_tv,
+                        ffmpeg=ffmpeg,
+                        dec_threads=dec_threads,
+                        flt_threads=flt_threads,
+                        on_batch_done=_on_batch,
+                    )
+                    for sp, sf in shard_specs
+                ]
+                shard_results = [f.result() for f in futs]
+    finally:
+        if sdir is not None:
+            shutil.rmtree(sdir, ignore_errors=True)
 
     # Merge shard detections & scene cuts (including cross-shard seam histogram check)
     all_dets: dict[int, list] = {}

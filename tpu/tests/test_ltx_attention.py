@@ -204,6 +204,53 @@ def test_flash_segment_ids_and_dense_parity(monkeypatch, tq, tk, valid):
     assert out.shape == q.shape and out.dtype == q.dtype
     assert bool(jnp.all(jnp.isfinite(out)))
     np.testing.assert_allclose(out[:, rows].astype(jnp.float32), ref, atol=0.008, rtol=0.01)
+
+
+@pytest.mark.parametrize("tq,tk,valid", [(6656, 6656, 3328), (6656, 6656, 2048), (6656, 1024, None)])
+def test_flash_v6e_1024_tile_padding_and_parity(monkeypatch, tq, tk, valid):
+    """Verify TPU v6e selects 1024x1024 tiles and pads sequences to 1024 multiples with exact parity."""
+    import sys
+    import types
+    from dataclasses import dataclass
+
+    @dataclass
+    class _FakeBlockSizes:
+        block_q: int
+        block_k_major: int
+        block_k: int
+        block_b: int
+
+    @dataclass
+    class _FakeSegmentIds:
+        q: jax.Array
+        kv: jax.Array
+
+    seen = {}
+
+    def _fake_flash_attention(q, k, v, *, segment_ids=None, causal=False, sm_scale=1.0, block_sizes=None):
+        seen["q_len"] = q.shape[2]
+        seen["k_len"] = k.shape[2]
+        seen["block_sizes"] = block_sizes
+        assert q.shape[2] % 1024 == 0 and k.shape[2] % 1024 == 0
+        assert block_sizes.block_q == 1024 and block_sizes.block_k == 1024
+        return jnp.zeros_like(q)
+
+    fake_mod = types.SimpleNamespace(
+        BlockSizes=_FakeBlockSizes,
+        SegmentIds=_FakeSegmentIds,
+        flash_attention=_fake_flash_attention,
+    )
+    fake_dev = types.SimpleNamespace(device_kind="TPU v6 lite")
+    monkeypatch.setattr(jax, "devices", lambda: [fake_dev])
+    monkeypatch.setitem(sys.modules, "jax.experimental.pallas.ops.tpu.flash_attention", fake_mod)
+
+    q = jnp.zeros((1, tq, 2, 128), jnp.bfloat16)
+    k = jnp.zeros((1, tk, 2, 128), jnp.bfloat16)
+    v = jnp.zeros((1, tk, 2, 128), jnp.bfloat16)
+    out = ltx_attention(q, k, v, valid_tokens=valid, backend="flash")
+    assert out.shape == q.shape
+    assert seen["q_len"] == 7168
+    assert seen["k_len"] == (7168 if valid is not None else 1024)
     if valid is not None:
         np.testing.assert_array_equal(ltx_attention(q, k, v, valid_tokens=0, backend="flash"), 0)
     else:

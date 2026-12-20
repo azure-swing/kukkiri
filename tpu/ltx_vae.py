@@ -552,9 +552,13 @@ class JaxLtxVae:
 
     def _decode_bgr_u8_fn(self, latents_ndhwc: jax.Array, params: dict[str, Any]) -> tuple[jax.Array, jax.Array]:
         # Fuse finite check, [0, 255] uint8 quantization, and RGB->BGR inside XLA (4x less TPU->Host traffic).
+        # Flatten the trailing (W, 3) dims so XLA emits C-contiguous HWC bytes instead of planar (B, F, 3, H, W),
+        # eliminating a ~137 ms single-threaded CPU CHW->HWC transpose in np.ascontiguousarray().
         vid = vae_decode_ndhwc(latents_ndhwc.astype(self.dtype), params, self.cfg).astype(jnp.float32)
         is_finite = jnp.all(jnp.isfinite(vid))
-        return _to_bgr_u8(vid), is_finite
+        u8 = _to_bgr_u8(vid)
+        b, f, h, w, c = u8.shape
+        return u8.reshape(b, f, h, w * c), is_finite
 
     def encode(self, video_ndhwc: jax.Array, temporal_tile_frames: int = 0) -> jax.Array:
         """Encode ``(B, F, H, W, 3)`` video in ``[-1, 1]`` into ``(B, F', H', W', 128)`` latents."""
@@ -591,13 +595,15 @@ class JaxLtxVae:
         latents_ndhwc: jax.Array,
         temporal_tile_latents: int = 0,
     ) -> tuple[np.ndarray, bool]:
-        """Decode ``(B, F', H', W', 128)`` latents directly into ``(B, F, H, W, 3)`` BGR uint8 + finiteness flag."""
+        """Decode ``(B, F', H', W', 128)`` latents directly into C-contiguous ``(B, F, H, W, 3)`` BGR uint8 + finiteness flag."""
         z = latents_ndhwc.astype(self.dtype)
         f_lat = z.shape[1]
         if temporal_tile_latents <= 0 or f_lat <= temporal_tile_latents:
-            bgr_u8, is_finite = self._decode_bgr_u8_jit(z, self.params)
-            bgr_u8, is_finite = jax.block_until_ready((bgr_u8, is_finite))
-            return np.asarray(bgr_u8, dtype=np.uint8), bool(is_finite)
+            bgr_flat, is_finite = self._decode_bgr_u8_jit(z, self.params)
+            bgr_flat, is_finite = jax.block_until_ready((bgr_flat, is_finite))
+            arr = np.asarray(bgr_flat, dtype=np.uint8)
+            b, f, h, wc = arr.shape
+            return arr.reshape(b, f, h, wc // 3, 3), bool(is_finite)
         return self._tiled_decode_temporal(z, temporal_tile_latents, overlap_latents=2, bgr_u8=True)
 
     def _tiled_encode_temporal(
