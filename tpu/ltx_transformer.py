@@ -31,6 +31,7 @@ from tpu.ltx_attention import (
     flash_attention_bhtd,
     flash_attention_prepadded,
     ltx_attention,
+    pallas_gate_quant_bhtd_to_btd,
     pallas_q_norm_bhtd,
     pallas_qkv_norm_rope_pad,
     prepare_flash_state,
@@ -457,6 +458,16 @@ def _attention_block(
         and t % 128 == 0
         and os.environ.get("KUKKIRI_PALLAS_QKV") != "0"
     )
+    use_pallas_gate_quant = (
+        use_pallas_qkv
+        and heads <= 128
+        and "to_gate_logits" in p
+        and quant_mode == "w8a8"
+        and "weight_scale" in p["to_out"]
+        and (b * t) > 16
+    )
+    out_raw_bhtd: jax.Array | None = None
+    out_raw_mask: jax.Array | None = None
     if use_pallas_qkv and context is None and "to_qkv" in p and rope_cs_bthd is not None and (t + flash_state[0]) % 128 == 0:
         qkv = _qlinear(x, p["to_qkv"], quant_mode, prequant=x_prequant)
         qh, kh, vh = pallas_qkv_norm_rope_pad(
@@ -469,12 +480,31 @@ def _attention_block(
             norm_eps=norm_eps,
             fp32_rope=True,
         )
-        out_bhtd = flash_attention_prepadded(qh, kh, vh, t, flash_state)
+        if use_pallas_gate_quant:
+            from jax.experimental.pallas.ops.tpu.flash_attention import flash_attention
+
+            _, _, seg_ids, block_sizes, active_mask, scale = flash_state
+            out_raw_bhtd = flash_attention(
+                qh, kh, vh, segment_ids=seg_ids, causal=False, sm_scale=scale, block_sizes=block_sizes
+            ).astype(x.dtype)
+            out_raw_mask = active_mask[:, 0, :, 0] if active_mask is not None else None
+            out_bhtd = None
+        else:
+            out_bhtd = flash_attention_prepadded(qh, kh, vh, t, flash_state)
     elif use_pallas_qkv and "cached_kv" in p and flash_state[0] == 0 and flash_state[1] == 0:
         q = _qlinear(x, p["to_q"], quant_mode, prequant=x_prequant)
         qh = pallas_q_norm_bhtd(q, p["q_norm"], heads=heads, norm_eps=norm_eps)
         kh, vh = p["cached_kv"]
-        out_bhtd = flash_attention_prepadded(qh, kh, vh, t, flash_state)
+        if use_pallas_gate_quant:
+            from jax.experimental.pallas.ops.tpu.flash_attention import flash_attention
+
+            _, _, seg_ids, block_sizes, _, scale = flash_state
+            out_raw_bhtd = flash_attention(
+                qh, kh, vh, segment_ids=seg_ids, causal=False, sm_scale=scale, block_sizes=block_sizes
+            ).astype(x.dtype)
+            out_bhtd = None
+        else:
+            out_bhtd = flash_attention_prepadded(qh, kh, vh, t, flash_state)
     elif flash_state is not None:
         if context is None and "to_qkv" in p:
             qkv = _qlinear(x, p["to_qkv"], quant_mode, prequant=x_prequant)
@@ -515,6 +545,20 @@ def _attention_block(
         out_bhtd = flash_attention_bhtd(qh, kh, vh, t, flash_state)
     else:
         out_bhtd = None
+
+    if out_raw_bhtd is not None:
+        gate_logits = _qlinear(x, p["to_gate_logits"], quant_mode, prequant=x_prequant)
+        q_btd, act_sc = pallas_gate_quant_bhtd_to_btd(
+            out_raw_bhtd, gate_logits, t, active_mask_bt=out_raw_mask
+        )
+        return quantized_linear_prequant(
+            q_btd,
+            act_sc,
+            p["to_out"]["weight"],
+            p["to_out"]["weight_scale"],
+            p["to_out"].get("bias"),
+            out_dtype=x.dtype,
+        )
 
     if out_bhtd is not None:
         if "to_gate_logits" in p:
