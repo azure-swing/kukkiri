@@ -257,6 +257,78 @@ def _flash_attention(q, k, v, valid, split, scale, tk):
     return out
 
 
+def _flash_tile_blocks(tq: int, tk: int, split: int) -> tuple[int, int]:
+    if _use_large_flash_tiles():
+        # Pad to 1024-token multiples on v6e (e.g. 6656 -> 7168) to unlock 1024x1024
+        # tiles: ~2.16x faster self-attention and ~2.43x faster cross-attention.
+        if split:
+            tile = 1024 if tq >= 1024 else 512 if tq >= 512 else 256 if tq >= 256 else 128
+            return tile, tile
+        qb = 1024 if tq >= 1024 else 512 if tq >= 512 else 256 if tq >= 256 else 128
+        kb = 1024 if tk >= 1024 else 512 if tk >= 512 else 256 if tk >= 256 else 128
+        return qb, kb
+    return 128, 128
+
+
+def prepare_flash_state(
+    batch: int,
+    tq: int,
+    tk: int,
+    *,
+    valid_tokens: jax.Array | None = None,
+    head_dim: int = 128,
+    backend: AttentionBackend = "auto",
+):
+    """Precompute ``SegmentIds``, active mask, and block sizes once outside a transformer scan."""
+    use_flash = backend == "flash" or (backend == "auto" and jax.default_backend() == "tpu" and head_dim == 128)
+    if not use_flash or head_dim != 128:
+        return None
+    from jax.experimental.pallas.ops.tpu.flash_attention import BlockSizes, SegmentIds
+
+    split = tk // 2 if valid_tokens is not None else 0
+    qb, kb = _flash_tile_blocks(tq, tk, split)
+    q_extra = -tq % qb
+    k_extra = -tk % kb
+    tq_pad = tq + q_extra
+    tk_pad = tk + k_extra
+    valid = jnp.asarray(tk if valid_tokens is None else valid_tokens, dtype=jnp.int32)
+    seg = _flash_segment_ids(batch, tq_pad, tk_pad, tk, valid, split)
+    seg_ids = SegmentIds(q=seg[0], kv=seg[1]) if seg is not None else None
+    if _use_large_flash_tiles():
+        bq = next((blk for blk in (1024, 512, 256, 128) if tq_pad >= blk and tq_pad % blk == 0), 128)
+        bk = next((blk for blk in (1024, 512, 256, 128) if tk_pad >= blk and tk_pad % blk == 0), 128)
+    else:
+        bq = next((blk for blk in (256, 128) if tq_pad % blk == 0), 128)
+        bk = next((blk for blk in (512, 256, 128) if tk_pad % blk == 0), 128)
+    block_sizes = BlockSizes(block_q=bq, block_k_major=bk, block_k=bk, block_b=1)
+    active_mask = _active(jnp.arange(tq_pad, dtype=jnp.int32), valid, split)[None, None, :, None] if split else None
+    return (q_extra, k_extra, seg_ids, block_sizes, active_mask, 1.0 / math.sqrt(head_dim))
+
+
+def flash_attention_bhtd(q: jax.Array, k: jax.Array, v: jax.Array, tq: int, state) -> jax.Array:
+    """Fast path for ``(B, H, T, D)`` tensors reusing hoisted ``prepare_flash_state`` metadata."""
+    from jax.experimental.pallas.ops.tpu.flash_attention import flash_attention
+
+    q_extra, k_extra, seg_ids, block_sizes, active_mask, scale = state
+    if q_extra:
+        q = jnp.pad(q, ((0, 0), (0, 0), (0, q_extra), (0, 0)))
+    if k_extra:
+        k = jnp.pad(k, ((0, 0), (0, 0), (0, k_extra), (0, 0)))
+        v = jnp.pad(v, ((0, 0), (0, 0), (0, k_extra), (0, 0)))
+    out = flash_attention(
+        q,
+        k,
+        v,
+        segment_ids=seg_ids,
+        causal=False,
+        sm_scale=scale,
+        block_sizes=block_sizes,
+    ).astype(q.dtype)
+    if active_mask is not None:
+        out = jnp.where(active_mask, out, jnp.zeros((), dtype=out.dtype))
+    return out[:, :, :tq]
+
+
 def ltx_attention(q, k, v, *, valid_tokens=None, backend: AttentionBackend = "auto", interpret=False):
     """Attend over [B,T,H,D]. valid_tokens counts real keys in *each* video half."""
     _, tq, heads, dim = q.shape
@@ -274,17 +346,7 @@ def ltx_attention(q, k, v, *, valid_tokens=None, backend: AttentionBackend = "au
     if use_flash:
         if dim != 128:
             raise ValueError("LTX TPU flash_attention requires head_dim=128")
-        if _use_large_flash_tiles():
-            # Pad to 1024-token multiples on v6e (e.g. 6656 -> 7168) to unlock 1024x1024
-            # tiles: ~2.16x faster self-attention and ~2.43x faster cross-attention.
-            if split:
-                tile = 1024 if tq >= 1024 else 512 if tq >= 512 else 256 if tq >= 256 else 128
-                q_block = k_block = tile
-            else:
-                q_block = 1024 if tq >= 1024 else 512 if tq >= 512 else 256 if tq >= 256 else 128
-                k_block = 1024 if tk >= 1024 else 512 if tk >= 512 else 256 if tk >= 256 else 128
-        else:
-            q_block = k_block = 128
+        q_block, k_block = _flash_tile_blocks(tq, tk, split)
         y = _flash_attention(_pad_heads(q, q_block), _pad_heads(k, k_block), _pad_heads(v, k_block), valid, split, scale, tk)
         return jnp.swapaxes(y[:, :, :tq], 1, 2)
     use_pallas = backend == "pallas"

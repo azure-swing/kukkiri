@@ -26,7 +26,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from tpu.ltx_attention import AttentionBackend, ltx_attention
+from tpu.ltx_attention import AttentionBackend, flash_attention_bhtd, ltx_attention, prepare_flash_state
 from tpu.ops import (
     QuantMode,
     gelu_tanh,
@@ -339,6 +339,39 @@ def cache_prompt_kv(params, context, sigmas, cfg: LtxTransformerConfig, quant_mo
     return trimmed
 
 
+def _prepare_rope_bhtd(
+    pe: tuple[jax.Array, jax.Array],
+    dtype: jnp.dtype,
+    rope_type: str,
+    head_dim: int,
+    *,
+    use_bf16: bool = True,
+) -> tuple[jax.Array, jax.Array] | None:
+    """Hoist transposed 128-wide split RoPE ``(cos, sin)`` outside the 48-layer scan."""
+    if rope_type != "split" or head_dim < 128:
+        return None
+    cos, sin = pe  # (B, L, H, D//2)
+    rope_dtype = dtype if use_bf16 else jnp.float32
+    cos_h = jnp.swapaxes(cos, 1, 2)[:, :, None].astype(rope_dtype)  # (B, H, 1, L, D//2)
+    sin_h = jnp.swapaxes(sin, 1, 2)[:, :, None].astype(rope_dtype)
+    return jnp.concatenate([cos_h, cos_h], axis=-1), jnp.concatenate([sin_h, sin_h], axis=-1)
+
+
+def _apply_rope_bhtd(
+    x_bhtd: jax.Array,
+    cf: jax.Array,
+    sf: jax.Array,
+    half: int,
+) -> jax.Array:
+    """Apply hoisted split RoPE directly on ``(B, H, T, D)`` without 64-lane padding."""
+    b, h, t, d = x_bhtd.shape
+    length = cf.shape[3]
+    orig_dtype = x_bhtd.dtype
+    xf = x_bhtd.astype(cf.dtype).reshape(b, h, -1, length, d)
+    x_rot = jnp.concatenate([-xf[..., half:], xf[..., :half]], axis=-1)
+    return (xf * cf + x_rot * sf).reshape(b, h, t, d).astype(orig_dtype)
+
+
 def _attention_block(
     x: jax.Array,
     context: jax.Array | None,
@@ -351,6 +384,8 @@ def _attention_block(
     pe: tuple[jax.Array, jax.Array] | None = None,
     valid_tokens: jax.Array | None = None,
     backend: AttentionBackend = "auto",
+    rope_bhtd: tuple[jax.Array, jax.Array] | None = None,
+    flash_state=None,
 ) -> jax.Array:
     ctx = x if context is None else context
     b, t, inner_dim = x.shape
@@ -388,15 +423,31 @@ def _attention_block(
     if "cached_kv" not in p:
         k = rms_norm(k, p["k_norm"], eps=norm_eps)
 
-    if pe is not None:
-        q = apply_rope(q, pe[0], pe[1], rope_type, heads)
-        k = apply_rope(k, pe[0], pe[1], rope_type, heads)
+    if flash_state is not None:
+        qh = jnp.swapaxes(q.reshape(b, t, heads, head_dim), 1, 2)
+        kh = jnp.swapaxes(k.reshape(b, k.shape[1], heads, head_dim), 1, 2)
+        vh = jnp.swapaxes(v.reshape(b, v.shape[1], heads, head_dim), 1, 2)
+        if pe is not None:
+            if rope_bhtd is not None:
+                half = head_dim // 2
+                qh = _apply_rope_bhtd(qh, rope_bhtd[0], rope_bhtd[1], half)
+                kh = _apply_rope_bhtd(kh, rope_bhtd[0], rope_bhtd[1], half)
+            else:
+                q = apply_rope(q, pe[0], pe[1], rope_type, heads)
+                k = apply_rope(k, pe[0], pe[1], rope_type, heads)
+                qh = jnp.swapaxes(q.reshape(b, t, heads, head_dim), 1, 2)
+                kh = jnp.swapaxes(k.reshape(b, k.shape[1], heads, head_dim), 1, 2)
+        out = jnp.swapaxes(flash_attention_bhtd(qh, kh, vh, t, flash_state), 1, 2)
+    else:
+        if pe is not None:
+            q = apply_rope(q, pe[0], pe[1], rope_type, heads)
+            k = apply_rope(k, pe[0], pe[1], rope_type, heads)
 
-    qh = q.reshape(b, t, heads, head_dim)
-    kh = k.reshape(b, k.shape[1], heads, head_dim)
-    vh = v.reshape(b, v.shape[1], heads, head_dim)
+        qh = q.reshape(b, t, heads, head_dim)
+        kh = k.reshape(b, k.shape[1], heads, head_dim)
+        vh = v.reshape(b, v.shape[1], heads, head_dim)
 
-    out = ltx_attention(qh, kh, vh, valid_tokens=valid_tokens, backend=backend)
+        out = ltx_attention(qh, kh, vh, valid_tokens=valid_tokens, backend=backend)
 
     if "to_gate_logits" in p:
         gate_logits = _qlinear(x, p["to_gate_logits"], quant_mode, prequant=x_prequant)  # (B, T, H)
@@ -455,6 +506,9 @@ def _transformer_block_forward(
     cfg: LtxTransformerConfig,
     quant_mode: QuantMode,
     valid_tokens: jax.Array | None,
+    rope_bhtd: tuple[jax.Array, jax.Array] | None = None,
+    self_flash_state=None,
+    cross_flash_state=None,
 ) -> jax.Array:
     """Single video transformer block forward (scanned 48x via ``jax.lax.scan``)."""
     # ts_mod: either dense (B, T, num_ada, D) or compact 3-segment (B, 3, num_ada, D)
@@ -479,6 +533,8 @@ def _transformer_block_forward(
         pe=pe,
         valid_tokens=valid_tokens,
         backend=cfg.attention_backend,
+        rope_bhtd=rope_bhtd,
+        flash_state=self_flash_state,
     )
     x = x + msa_out * gate_msa
 
@@ -501,6 +557,7 @@ def _transformer_block_forward(
             rope_type=cfg.rope_type,
             quant_mode=quant_mode,
             backend=cfg.attention_backend,
+            flash_state=cross_flash_state,
         )
         x = x + ca_out * gate_ca
     else:
@@ -513,6 +570,7 @@ def _transformer_block_forward(
             rope_type=cfg.rope_type,
             quant_mode=quant_mode,
             backend=cfg.attention_backend,
+            flash_state=cross_flash_state,
         )
 
     # 3. Feed-forward (GELU-tanh)
@@ -585,6 +643,21 @@ def ltx_video_forward(
     if pe is None:
         pe = precompute_rope_freqs(positions, cfg, jnp.float32)
 
+    # Hoist FlashAttention SegmentIds / active mask and transposed 128-wide RoPE
+    # once outside all 48 transformer blocks.
+    self_flash_state = prepare_flash_state(
+        b, t, t, valid_tokens=valid_tokens, head_dim=cfg.attention_head_dim, backend=cfg.attention_backend
+    )
+    cross_flash_state = prepare_flash_state(
+        b, t, ctx.shape[1], valid_tokens=None, head_dim=cfg.attention_head_dim, backend=cfg.attention_backend
+    )
+    use_bf16_rope = jax.default_backend() == "tpu" and os.environ.get("KUKKIRI_ROPE_FP32") != "1"
+    rope_bhtd = (
+        _prepare_rope_bhtd(pe, dtype, cfg.rope_type, cfg.attention_head_dim, use_bf16=use_bf16_rope)
+        if self_flash_state is not None
+        else None
+    )
+
     # Scan across all 48 transformer blocks
     def _scan_body(carry_x, block_params):
         next_x = _transformer_block_forward(
@@ -598,6 +671,9 @@ def ltx_video_forward(
             cfg=cfg,
             quant_mode=quant_mode,
             valid_tokens=valid_tokens,
+            rope_bhtd=rope_bhtd,
+            self_flash_state=self_flash_state,
+            cross_flash_state=cross_flash_state,
         )
         return next_x, None
 
