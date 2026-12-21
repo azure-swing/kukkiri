@@ -22,7 +22,7 @@ import numpy as np
 
 from kukkiri.geometry import CLIP, LEAD
 from kukkiri.weights import adapter_extra, lora_path, ltx_paths
-from tpu.ltx_attention import AttentionBackend
+from tpu.ltx_attention import AttentionBackend, ensure_tpu_pallas_imported
 from tpu.ltx_transformer import (
     LtxTransformerConfig,
     build_abstract_ltx_params,
@@ -233,6 +233,7 @@ class JaxLtxRestorer:
             raise ValueError(f"Unknown LTX attention backend {attention_backend!r}")
         if attention_backend in ("pallas", "flash") and jax.default_backend() != "tpu":
             raise ValueError(f"--attention {attention_backend} requires a TPU")
+        ensure_tpu_pallas_imported()
         self.weights_dir = Path(weights_dir)
         self.version = version
         self.strength = strength
@@ -433,6 +434,7 @@ def precompile_ltx_denoise(
         raise ValueError(f"Unknown LTX attention backend {attention_backend!r}")
     if attention_backend in ("pallas", "flash") and jax.default_backend() != "tpu":
         raise ValueError(f"--attention {attention_backend} requires a TPU")
+    ensure_tpu_pallas_imported()
 
     dt = dtype if dtype is not None else preferred_compute_dtype()
     cfg, tr_params_sds = build_abstract_ltx_params(
