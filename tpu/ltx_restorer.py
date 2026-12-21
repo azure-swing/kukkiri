@@ -167,7 +167,7 @@ def _denoise_core(
             params,
             cfg,
             quant_mode=quant_mode,
-            ts_segments=(ts_values_3, is_lead, is_ref),
+            ts_segments=(ts_values_3, is_lead, is_ref, n_lead, n_tgt),
             pe=pe,
             valid_tokens=valid_tokens,
             output_length=n_tgt,

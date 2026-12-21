@@ -374,30 +374,36 @@ def pallas_qkv_norm_rope_pad(
     heads: int,
     norm_eps: float,
     fp32_rope: bool = True,
+    has_gate: bool = False,
     bt: int = 128,
     interpret: bool = False,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Single-pass TPU Pallas kernel fusing ``split(qkv) + q_norm + k_norm + BTHD->BHTD + RoPE + zero-pad``.
+):
+    """Single-pass TPU Pallas kernel fusing ``split(qkv[+gate]) + q_norm + k_norm + BTHD->BHTD + RoPE + zero-pad``.
 
-    Accepts ``qkv`` directly in its matmul output layout ``(B, T, 3*H*D)`` so TPU
-    ``(8, 128)`` tiling is preserved with zero HBM layout copies (~22 ms/clip saved
-    over a 5D ``(B, T, 3, H, D)`` input view), performing the split and reshape in VMEM.
+    Accepts ``qkv`` directly in its matmul output layout ``(B, T, 3*H*D)`` (or
+    ``(B, T, 3*H*D + gate_pad)`` when ``has_gate=True``) so TPU ``(8, 128)`` tiling
+    is preserved with zero HBM layout copies. Supports half-length mirrored ``cs_bthd``
+    (wrapping via ``% n_cs``) to halve RoPE HBM reads across all 48 layers.
     """
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
 
-    b, t, d3 = qkv.shape
-    inner_dim = d3 // 3
+    b, t, total_cols = qkv.shape
+    inner_dim = int(q_norm_w.shape[0])
     d = inner_dim // heads
     half = d // 2
+    gate_pad = total_cols - 3 * inner_dim if has_gate else 0
+    if has_gate and gate_pad < heads:
+        raise ValueError(f"Expected fused QKV+gate width >= {3 * inner_dim + heads}, got {total_cols}")
     n_real = t // bt
     n_pad = t_pad // bt
+    n_cs = cs_bthd.shape[1] // bt
     eps = float(norm_eps)
 
     qn_hd = q_norm_w.reshape(1, heads, d).astype(qkv.dtype)
     kn_hd = k_norm_w.reshape(1, heads, d).astype(qkv.dtype)
 
-    def kernel(qkv_ref, qnw_ref, knw_ref, cs_ref, qo_ref, ko_ref, vo_ref):
+    def _run_qkv(qkv_ref, qnw_ref, knw_ref, cs_ref, qo_ref, ko_ref, vo_ref, go_ref=None):
         ti = pl.program_id(1)
 
         @pl.when(ti < n_real)
@@ -405,7 +411,7 @@ def pallas_qkv_norm_rope_pad(
             raw = qkv_ref[...]
             q = raw[:, :inner_dim].reshape(bt, heads, d)
             k = raw[:, inner_dim : 2 * inner_dim].reshape(bt, heads, d)
-            v = raw[:, 2 * inner_dim :].reshape(bt, heads, d)
+            v = raw[:, 2 * inner_dim : 3 * inner_dim].reshape(bt, heads, d)
             qn, kn = qnw_ref[0], knw_ref[0]
 
             qf = q.astype(jnp.float32)
@@ -430,6 +436,9 @@ def pallas_qkv_norm_rope_pad(
                 qo_ref[...] = jnp.concatenate([q1 * c - q2 * s, q2 * c + q1 * s], axis=-1)
                 ko_ref[...] = jnp.concatenate([k1 * c - k2 * s, k2 * c + k1 * s], axis=-1)
             vo_ref[...] = vv
+            if go_ref is not None:
+                g_raw = raw[:, 3 * inner_dim :]
+                go_ref[...] = (2.0 * jax.nn.sigmoid(g_raw.astype(jnp.float32))).astype(qkv_ref.dtype)
 
         @pl.when(ti >= n_real)
         def do_pad():
@@ -437,24 +446,46 @@ def pallas_qkv_norm_rope_pad(
             qo_ref[...] = z
             ko_ref[...] = z
             vo_ref[...] = z
+            if go_ref is not None:
+                go_ref[...] = jnp.zeros((bt, gate_pad), dtype=qkv_ref.dtype)
 
     out_sds = jax.ShapeDtypeStruct((b, heads, t_pad, d), qkv.dtype)
+    in_specs = (
+        pl.BlockSpec((None, bt, total_cols), lambda bi, ti: (bi, jnp.minimum(ti, n_real - 1), 0)),
+        pl.BlockSpec((1, heads, d), lambda bi, ti: (0, 0, 0)),
+        pl.BlockSpec((1, heads, d), lambda bi, ti: (0, 0, 0)),
+        pl.BlockSpec((None, bt, heads, d), lambda bi, ti: (bi, jnp.minimum(ti, n_real - 1) % n_cs, 0, 0)),
+    )
+    base_out_specs = (
+        pl.BlockSpec((None, heads, bt, d), lambda bi, ti: (bi, 0, ti, 0)),
+        pl.BlockSpec((None, heads, bt, d), lambda bi, ti: (bi, 0, ti, 0)),
+        pl.BlockSpec((None, heads, bt, d), lambda bi, ti: (bi, 0, ti, 0)),
+    )
     params_type = getattr(pltpu, "CompilerParams", None) or pltpu.TPUCompilerParams
+    if has_gate:
+        gate_sds = jax.ShapeDtypeStruct((b, t_pad, gate_pad), qkv.dtype)
+        qh, kh, vh, gates_pad = pl.pallas_call(
+            lambda qkv_ref, qnw_ref, knw_ref, cs_ref, qo_ref, ko_ref, vo_ref, go_ref: _run_qkv(
+                qkv_ref, qnw_ref, knw_ref, cs_ref, qo_ref, ko_ref, vo_ref, go_ref
+            ),
+            out_shape=(out_sds, out_sds, out_sds, gate_sds),
+            grid=(b, n_pad),
+            in_specs=in_specs,
+            out_specs=base_out_specs + (pl.BlockSpec((None, bt, gate_pad), lambda bi, ti: (bi, ti, 0)),),
+            compiler_params=params_type(dimension_semantics=("parallel", "parallel")),
+            interpret=interpret,
+            name="pallas_qkv_gate_norm_rope_pad",
+        )(qkv, qn_hd, kn_hd, cs_bthd)
+        return qh, kh, vh, gates_pad[:, :t, :]
+
     return pl.pallas_call(
-        kernel,
+        lambda qkv_ref, qnw_ref, knw_ref, cs_ref, qo_ref, ko_ref, vo_ref: _run_qkv(
+            qkv_ref, qnw_ref, knw_ref, cs_ref, qo_ref, ko_ref, vo_ref, None
+        ),
         out_shape=(out_sds, out_sds, out_sds),
         grid=(b, n_pad),
-        in_specs=(
-            pl.BlockSpec((None, bt, d3), lambda bi, ti: (bi, jnp.minimum(ti, n_real - 1), 0)),
-            pl.BlockSpec((1, heads, d), lambda bi, ti: (0, 0, 0)),
-            pl.BlockSpec((1, heads, d), lambda bi, ti: (0, 0, 0)),
-            pl.BlockSpec((None, bt, heads, d), lambda bi, ti: (bi, jnp.minimum(ti, n_real - 1), 0, 0)),
-        ),
-        out_specs=(
-            pl.BlockSpec((None, heads, bt, d), lambda bi, ti: (bi, 0, ti, 0)),
-            pl.BlockSpec((None, heads, bt, d), lambda bi, ti: (bi, 0, ti, 0)),
-            pl.BlockSpec((None, heads, bt, d), lambda bi, ti: (bi, 0, ti, 0)),
-        ),
+        in_specs=in_specs,
+        out_specs=base_out_specs,
         compiler_params=params_type(dimension_semantics=("parallel", "parallel")),
         interpret=interpret,
         name="pallas_qkv_norm_rope_pad",
@@ -467,38 +498,64 @@ def pallas_q_norm_bhtd(
     *,
     heads: int,
     norm_eps: float,
+    has_gate: bool = False,
     bt: int = 128,
     interpret: bool = False,
-) -> jax.Array:
-    """Single-pass TPU Pallas kernel fusing ``q_norm + BTHD->BHTD`` for cross-attention Q.
+):
+    """Single-pass TPU Pallas kernel fusing ``q_norm + BTHD->BHTD`` (and optional gate) for cross-attention Q.
 
-    Accepts ``q`` directly in its matmul output layout ``(B, T, H*D)`` to avoid HBM
-    re-tiling copies before entering VMEM.
+    Accepts ``q`` directly in its matmul output layout ``(B, T, H*D)`` (or
+    ``(B, T, H*D + gate_pad)`` when ``has_gate=True``) to avoid HBM re-tiling copies.
     """
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
 
-    b, t, inner_dim = q.shape
+    b, t, total_cols = q.shape
+    inner_dim = int(q_norm_w.shape[0])
     d = inner_dim // heads
+    gate_pad = total_cols - inner_dim if has_gate else 0
+    if has_gate and gate_pad < heads:
+        raise ValueError(f"Expected fused Q+gate width >= {inner_dim + heads}, got {total_cols}")
     eps = float(norm_eps)
     qn_hd = q_norm_w.reshape(1, heads, d).astype(q.dtype)
 
-    def kernel(q_ref, qnw_ref, qo_ref):
-        qv = q_ref[...].reshape(bt, heads, d)
+    def _run_q(q_ref, qnw_ref, qo_ref, go_ref=None):
+        raw = q_ref[...]
+        qv = (raw[:, :inner_dim] if has_gate else raw).reshape(bt, heads, d)
         qf = qv.astype(jnp.float32)
         q_normed = (qf * lax.rsqrt(jnp.mean(qf * qf, axis=(1, 2), keepdims=True) + eps)).astype(qv.dtype) * qnw_ref[0][None]
         qo_ref[...] = jnp.swapaxes(q_normed, 0, 1)
+        if go_ref is not None:
+            g_raw = raw[:, inner_dim:]
+            go_ref[...] = (2.0 * jax.nn.sigmoid(g_raw.astype(jnp.float32))).astype(q_ref.dtype)
 
     params_type = getattr(pltpu, "CompilerParams", None) or pltpu.TPUCompilerParams
+    in_specs = (
+        pl.BlockSpec((None, bt, total_cols), lambda bi, ti: (bi, ti, 0)),
+        pl.BlockSpec((1, heads, d), lambda bi, ti: (0, 0, 0)),
+    )
+    q_out_spec = pl.BlockSpec((None, heads, bt, d), lambda bi, ti: (bi, 0, ti, 0))
+    if has_gate:
+        return pl.pallas_call(
+            lambda q_ref, qnw_ref, qo_ref, go_ref: _run_q(q_ref, qnw_ref, qo_ref, go_ref),
+            out_shape=(
+                jax.ShapeDtypeStruct((b, heads, t, d), q.dtype),
+                jax.ShapeDtypeStruct((b, t, gate_pad), q.dtype),
+            ),
+            grid=(b, t // bt),
+            in_specs=in_specs,
+            out_specs=(q_out_spec, pl.BlockSpec((None, bt, gate_pad), lambda bi, ti: (bi, ti, 0))),
+            compiler_params=params_type(dimension_semantics=("parallel", "parallel")),
+            interpret=interpret,
+            name="pallas_q_gate_norm_bhtd",
+        )(q, qn_hd)
+
     return pl.pallas_call(
-        kernel,
+        lambda q_ref, qnw_ref, qo_ref: _run_q(q_ref, qnw_ref, qo_ref, None),
         out_shape=jax.ShapeDtypeStruct((b, heads, t, d), q.dtype),
         grid=(b, t // bt),
-        in_specs=(
-            pl.BlockSpec((None, bt, inner_dim), lambda bi, ti: (bi, ti, 0)),
-            pl.BlockSpec((1, heads, d), lambda bi, ti: (0, 0, 0)),
-        ),
-        out_specs=pl.BlockSpec((None, heads, bt, d), lambda bi, ti: (bi, 0, ti, 0)),
+        in_specs=in_specs,
+        out_specs=q_out_spec,
         compiler_params=params_type(dimension_semantics=("parallel", "parallel")),
         interpret=interpret,
         name="pallas_q_norm_bhtd",
@@ -511,23 +568,31 @@ def pallas_gate_quant_bhtd_to_btd(
     t_real: int,
     *,
     active_mask_bt: jax.Array | None = None,
+    gates_precomputed: bool = False,
     bt: int = 128,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Single-pass TPU Pallas kernel fusing ``slice(:t_real) + mask + gate + INT8 quant + BHTD->BTD``.
 
     Outputs ``(B, T, H*D)`` INT8 directly in TPU matmul tile layout (no post-kernel
-    re-tiling copy before ``to_out``).
+    re-tiling copy before ``to_out``). When ``gates_precomputed=True``, ``gate_logits``
+    already contains ``2 * sigmoid(...)`` padded to a multiple of 128 from the fused QKV/Q kernel.
     """
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
 
     b, h, _, d = out_bhtd.shape
     hd = h * d
-    gates = (2.0 * jax.nn.sigmoid(gate_logits.astype(jnp.float32))).astype(out_bhtd.dtype)
-    if active_mask_bt is not None:
-        gates = jnp.where(active_mask_bt[..., None], gates, jnp.zeros((), dtype=gates.dtype))
-    gates_128 = jnp.pad(gates, ((0, 0), (0, 0), (0, 128 - h))) if h < 128 else gates
+    if gates_precomputed:
+        gates_128 = gate_logits
+        if active_mask_bt is not None:
+            gates_128 = jnp.where(active_mask_bt[..., None], gates_128, jnp.zeros((), dtype=gates_128.dtype))
+    else:
+        gates = (2.0 * jax.nn.sigmoid(gate_logits.astype(jnp.float32))).astype(out_bhtd.dtype)
+        if active_mask_bt is not None:
+            gates = jnp.where(active_mask_bt[..., None], gates, jnp.zeros((), dtype=gates.dtype))
+        gates_128 = jnp.pad(gates, ((0, 0), (0, 0), (0, 128 - h))) if h < 128 else gates
+    g_cols = gates_128.shape[-1]
 
     def kernel(out_ref, g_ref, q_ref, sc_ref):
         ov = jnp.swapaxes(out_ref[...], 0, 1)  # (bt, H, D)
@@ -548,7 +613,7 @@ def pallas_gate_quant_bhtd_to_btd(
         grid=(b, t_real // bt),
         in_specs=(
             pl.BlockSpec((None, h, bt, d), lambda bi, ti: (bi, 0, ti, 0)),
-            pl.BlockSpec((None, bt, 128), lambda bi, ti: (bi, ti, 0)),
+            pl.BlockSpec((None, bt, g_cols), lambda bi, ti: (bi, ti, 0)),
         ),
         out_specs=(
             pl.BlockSpec((None, bt, hd), lambda bi, ti: (bi, ti, 0)),
@@ -559,6 +624,186 @@ def pallas_gate_quant_bhtd_to_btd(
         name="pallas_gate_quant_bhtd",
     )(out_bhtd, gates_128)
     return q_btd, sc_128[:, :, :1]
+
+
+def pallas_gelu_quant_btd(
+    h: jax.Array,
+    *,
+    bt: int = 64,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """Single-pass TPU Pallas VMEM kernel fusing ``gelu_tanh + per-token INT8 quant``.
+
+    Eliminates the second full-tensor HBM read of the 4x expanded FFN activation
+    (218 MB per layer at 6656x16384 BF16) by keeping each ``(bt, D_ff)`` tile (~2 MB
+    at ``bt=64``) resident in v6e VMEM across ``gelu_tanh``, ``max(abs)``, and INT8
+    quantization.
+    """
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    is_2d = h.ndim == 2
+    h3 = h[None] if is_2d else h
+    b, t, d_ff = h3.shape
+
+    def kernel(h_ref, q_ref, sc_ref):
+        y = jax.nn.gelu(h_ref[...].astype(jnp.float32), approximate=True)
+        ma = jnp.maximum(jnp.max(jnp.abs(y), axis=-1, keepdims=True), 1e-8)
+        q_ref[...] = jnp.clip(jnp.round(y * (127.0 / ma)), -127.0, 127.0).astype(jnp.int8)
+        sc_ref[...] = jnp.broadcast_to(ma * (1.0 / 127.0), (bt, 128))
+
+    params_type = getattr(pltpu, "CompilerParams", None) or pltpu.TPUCompilerParams
+    q_i8, sc_128 = pl.pallas_call(
+        kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct((b, t, d_ff), jnp.int8),
+            jax.ShapeDtypeStruct((b, t, 128), jnp.float32),
+        ),
+        grid=(b, t // bt),
+        in_specs=(pl.BlockSpec((None, bt, d_ff), lambda bi, ti: (bi, ti, 0)),),
+        out_specs=(
+            pl.BlockSpec((None, bt, d_ff), lambda bi, ti: (bi, ti, 0)),
+            pl.BlockSpec((None, bt, 128), lambda bi, ti: (bi, ti, 0)),
+        ),
+        compiler_params=params_type(dimension_semantics=("parallel", "parallel")),
+        interpret=interpret,
+        name="pallas_gelu_quant_btd",
+    )(h3)
+    sc = sc_128[:, :, :1]
+    if is_2d:
+        return q_i8[0], sc[0]
+    return q_i8, sc
+
+
+def pallas_adaln_rmsnorm_quant_btd(
+    x: jax.Array,
+    sst_3: jax.Array | None,
+    *,
+    n_lead: int,
+    n_tgt: int,
+    delta: jax.Array | None = None,
+    has_gate: bool = False,
+    has_adaln: bool = True,
+    norm_eps: float = 1e-6,
+    bt: int = 128,
+    interpret: bool = False,
+):
+    """Single-pass TPU Pallas VMEM kernel fusing ``[residual + gate] + rms_norm + 3-segment AdaLN + INT8 quant``.
+
+    Computes per-row segment selection inside each ``(bt, D)`` VMEM tile via
+    ``ti * bt + arange(bt)`` against ``n_lead`` and ``n_tgt`` (correctly handling
+    arbitrary non-multiple-of-``bt`` boundaries) without reading dense boolean masks
+    or materializing intermediate BF16 normalized/modulated tensors in HBM.
+
+    ``sst_3`` layout (packed along axis 1 of ``(B, K, 3, D)`` -> ``(B, 3*K, D)`` padded
+    to a multiple of 8 rows for TPU Mosaic tiling):
+      - ``delta is None`` (site 1): ``sst_3`` has ``K=2`` -> ``[shift, scale]``.
+        Returns ``(q_i8, act_scale)``.
+      - ``delta is not None``:
+        - ``has_gate=True, has_adaln=True``: ``K=3`` -> ``[gate_prev, shift_next, scale_next]``.
+        - ``has_gate=True, has_adaln=False``: ``K=1`` -> ``[gate_prev]``.
+        - ``has_gate=False, has_adaln=True``: ``K=2`` -> ``[shift_next, scale_next]``.
+        Returns ``(x_new, q_i8, act_scale)``.
+    """
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    b, t, d = x.shape
+    eps = float(norm_eps)
+    has_delta = delta is not None
+    if sst_3 is not None:
+        # sst_3: (B, 3, K, D) -> transpose to (B, K, 3, D) -> reshape (B, 3*K, D) -> pad rows to multiple of 8
+        k_mod = sst_3.shape[2]
+        sst_flat = jnp.swapaxes(sst_3, 1, 2).reshape(b, 3 * k_mod, d).astype(x.dtype)
+        pad_rows = (-sst_flat.shape[1]) % 8
+        if pad_rows:
+            sst_flat = jnp.pad(sst_flat, ((0, 0), (0, pad_rows), (0, 0)))
+        sst_rows = sst_flat.shape[1]
+    else:
+        sst_flat = None
+        sst_rows = 0
+
+    def _select_row(sst_v, slot: int, is_lead_t: jax.Array, is_ref_t: jax.Array) -> jax.Array:
+        base = slot * 3
+        s0 = sst_v[base : base + 1]
+        s1 = sst_v[base + 1 : base + 2]
+        s2 = sst_v[base + 2 : base + 3]
+        return jnp.where(is_ref_t, s2, jnp.where(is_lead_t, s0, s1))
+
+    def _body(x_v, delta_v, sst_v, ti):
+        row_idx = ti * bt + jnp.arange(bt, dtype=jnp.int32)
+        is_lead_t = (row_idx < n_lead)[:, None]
+        is_ref_t = (row_idx >= n_tgt)[:, None]
+        slot = 0
+        if has_delta:
+            if has_gate:
+                gate_prev = _select_row(sst_v, slot, is_lead_t, is_ref_t)
+                slot += 1
+                x_new_f32 = x_v.astype(jnp.float32) + delta_v.astype(jnp.float32) * gate_prev.astype(jnp.float32)
+            else:
+                x_new_f32 = x_v.astype(jnp.float32) + delta_v.astype(jnp.float32)
+            x_new = x_new_f32.astype(x_v.dtype)
+        else:
+            x_new = x_v
+
+        xf = x_new.astype(jnp.float32)
+        xn_f32 = xf * lax.rsqrt(jnp.mean(xf * xf, axis=-1, keepdims=True) + eps)
+        if has_adaln:
+            shift = _select_row(sst_v, slot, is_lead_t, is_ref_t).astype(jnp.float32)
+            scale = _select_row(sst_v, slot + 1, is_lead_t, is_ref_t).astype(jnp.float32)
+            y = xn_f32 * (1.0 + scale) + shift
+        else:
+            y = xn_f32
+
+        ma = jnp.maximum(jnp.max(jnp.abs(y), axis=-1, keepdims=True), 1e-8)
+        q_i8 = jnp.clip(jnp.round(y * (127.0 / ma)), -127.0, 127.0).astype(jnp.int8)
+        sc = jnp.broadcast_to(ma * (1.0 / 127.0), (bt, 128))
+        return x_new, q_i8, sc
+
+    params_type = getattr(pltpu, "CompilerParams", None) or pltpu.TPUCompilerParams
+    q_sds = jax.ShapeDtypeStruct((b, t, d), jnp.int8)
+    sc_sds = jax.ShapeDtypeStruct((b, t, 128), jnp.float32)
+    x_spec = pl.BlockSpec((None, bt, d), lambda bi, ti: (bi, ti, 0))
+    sc_spec = pl.BlockSpec((None, bt, 128), lambda bi, ti: (bi, ti, 0))
+    sst_spec = pl.BlockSpec((None, sst_rows, d), lambda bi, ti: (bi, 0, 0))
+
+    if has_delta:
+        x_sds = jax.ShapeDtypeStruct((b, t, d), x.dtype)
+
+        def kernel_res(x_ref, d_ref, sst_ref, xo_ref, qo_ref, sc_ref):
+            x_new, q_i8, sc = _body(x_ref[...], d_ref[...], sst_ref[...], pl.program_id(1))
+            xo_ref[...] = x_new
+            qo_ref[...] = q_i8
+            sc_ref[...] = sc
+
+        x_out, q_i8, sc_128 = pl.pallas_call(
+            kernel_res,
+            out_shape=(x_sds, q_sds, sc_sds),
+            grid=(b, t // bt),
+            in_specs=(x_spec, x_spec, sst_spec),
+            out_specs=(x_spec, x_spec, sc_spec),
+            compiler_params=params_type(dimension_semantics=("parallel", "parallel")),
+            interpret=interpret,
+            name="pallas_residual_adaln_rmsnorm_quant",
+        )(x, delta, sst_flat)
+        return x_out, q_i8, sc_128[:, :, :1]
+
+    def kernel_no_res(x_ref, sst_ref, qo_ref, sc_ref):
+        _, q_i8, sc = _body(x_ref[...], None, sst_ref[...], pl.program_id(1))
+        qo_ref[...] = q_i8
+        sc_ref[...] = sc
+
+    q_i8, sc_128 = pl.pallas_call(
+        kernel_no_res,
+        out_shape=(q_sds, sc_sds),
+        grid=(b, t // bt),
+        in_specs=(x_spec, sst_spec),
+        out_specs=(x_spec, sc_spec),
+        compiler_params=params_type(dimension_semantics=("parallel", "parallel")),
+        interpret=interpret,
+        name="pallas_adaln_rmsnorm_quant",
+    )(x, sst_flat)
+    return q_i8, sc_128[:, :, :1]
 
 
 def ltx_attention(q, k, v, *, valid_tokens=None, backend: AttentionBackend = "auto", interpret=False):
