@@ -593,7 +593,7 @@ def _scan_one_shard(
             vf_parts.append(f"select=not(mod(n\\,{stride}))")
         else:
             vf_parts.append(f"select=not(mod(n+{offset}\\,{stride}))")
-    vf_parts.append(f"scale={res}:{res}:flags=bilinear")
+    vf_parts.append(f"scale={res}:{res}:flags=fast_bilinear")
     vf = ",".join(vf_parts)
 
     cmd = [
@@ -676,7 +676,25 @@ def _scan_one_shard(
                 break
 
             with tpu_lock:
-                burst_dets = [det.detect_resized_u8(buf, n, orig_hw) for buf, n, _ in pending]
+                if (
+                    len(pending) >= 2
+                    and getattr(det, "backend_used", "") == "jax"
+                    and hasattr(det, "submit_resized_u8_async")
+                ):
+                    burst_hosts = []
+                    prev_h = det.submit_resized_u8_async(pending[0][0])
+                    for bi_p in range(1, len(pending)):
+                        nxt_h = det.submit_resized_u8_async(pending[bi_p][0])
+                        burst_hosts.append(det.fetch_resized_u8_host(prev_h))
+                        prev_h = nxt_h
+                    burst_hosts.append(det.fetch_resized_u8_host(prev_h))
+                    burst_dets = None
+                else:
+                    burst_hosts = None
+                    burst_dets = [det.detect_resized_u8(buf, n, orig_hw) for buf, n, _ in pending]
+
+            if burst_dets is None and burst_hosts is not None:
+                burst_dets = [det.decode_host_outputs(hp, n, orig_hw) for hp, (_, n, _) in zip(burst_hosts, pending)]
 
             for (_, n, tv), per_frame in zip(pending, burst_dets):
                 for bi in range(n):
@@ -706,6 +724,209 @@ def _scan_one_shard(
         raise FFmpegError(f"fast-scan ffmpeg decode failed ({rc}): {err_txt}")
 
     return dets_by_src, cuts_by_src, scanned_src_frames, first_hist, prev_hist
+
+
+def _fast_scan_shards_async(
+    shard_specs: list[tuple[Path, int]],
+    *,
+    stride: int,
+    orig_hw: tuple[int, int],
+    det,
+    cut_tv: float,
+    ffmpeg: str,
+    dec_threads: int,
+    flt_threads: int,
+    on_batch_done: Callable[[int], None] | None = None,
+) -> list[tuple[dict[int, list], set[int], list[int], np.ndarray | None, np.ndarray | None]]:
+    """Central async double-buffered Stage-1 scanner for JAX/TPU RF-DETR.
+
+    Decodes all ``W`` shards in parallel on CPU (FFmpeg ``fast_bilinear`` + histogram TV),
+    streams batches into a single dedicated TPU dispatcher that overlaps batch ``k+1``
+    H2D + TPU RF-DETR with batch ``k`` D2H, and hands compact host summaries off to a
+    dedicated CPU postprocess thread (zero ``tpu_lock`` stalls, zero CPU decode stalls).
+    """
+    from tpu.pipeline import FACE_LABEL, MOSAIC_LABEL
+
+    res = int(getattr(det, "resolution", 384))
+    batch_sz = int(getattr(det, "batch_size", 32))
+    frame_bytes = res * res * 3
+    n_shards = len(shard_specs)
+
+    shard_dets: list[dict[int, list]] = [{} for _ in range(n_shards)]
+    shard_cuts: list[set[int]] = [set() for _ in range(n_shards)]
+    shard_frames: list[list[int]] = [[] for _ in range(n_shards)]
+    shard_first_h: list[np.ndarray | None] = [None] * n_shards
+    shard_last_h: list[np.ndarray | None] = [None] * n_shards
+
+    tpu_q: queue.Queue = queue.Queue(maxsize=max(8, n_shards * 2))
+    post_q: queue.Queue = queue.Queue(maxsize=max(8, n_shards * 2))
+    stop_ev = threading.Event()
+    errors: list[BaseException] = []
+    err_lock = threading.Lock()
+
+    def _record_err(exc: BaseException) -> None:
+        with err_lock:
+            errors.append(exc)
+        stop_ev.set()
+
+    def _put_abortable(q: queue.Queue, item) -> bool:
+        while not stop_ev.is_set():
+            try:
+                q.put(item, timeout=0.2)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _decode_shard(s_idx: int, shard_path: Path, start_frame: int) -> None:
+        offset = start_frame % max(1, stride)
+        first_local = (stride - offset) % stride if stride > 1 else 0
+        vf_parts = []
+        if stride > 1:
+            if offset == 0:
+                vf_parts.append(f"select=not(mod(n\\,{stride}))")
+            else:
+                vf_parts.append(f"select=not(mod(n+{offset}\\,{stride}))")
+        vf_parts.append(f"scale={res}:{res}:flags=fast_bilinear")
+        cmd = [
+            ffmpeg, "-nostdin", "-loglevel", "error",
+            "-threads", str(max(2, dec_threads)),
+            "-i", str(shard_path),
+            "-filter_threads", str(max(2, flt_threads)),
+            "-vf", ",".join(vf_parts),
+            "-vsync", "vfr",
+            "-f", "rawvideo", "-pix_fmt", "bgr24", "-",
+        ]
+        err = tempfile.TemporaryFile()
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err)
+        _enlarge_pipe(proc.stdout)
+        prev_hist: np.ndarray | None = None
+        local_i = 0
+        try:
+            assert proc.stdout is not None
+            while not stop_ev.is_set():
+                buf = np.zeros((batch_sz, res, res, 3), dtype=np.uint8)
+                mv = memoryview(buf).cast("B")
+                got = 0
+                for bi in range(batch_sz):
+                    off = bi * frame_bytes
+                    end = off + frame_bytes
+                    pos = off
+                    while pos < end:
+                        chunk = proc.stdout.readinto(mv[pos:end])
+                        if not chunk:
+                            break
+                        pos += chunk
+                    if pos < end:
+                        break
+                    got += 1
+                if got == 0:
+                    break
+                hists = _batch_hists_u8(buf, got)
+                if shard_first_h[s_idx] is None:
+                    shard_first_h[s_idx] = hists[0].copy()
+                prevs = np.concatenate([hists[:1] if prev_hist is None else prev_hist[None], hists[:-1]], axis=0)
+                tv = 0.5 * np.abs(hists - prevs).sum(axis=1)
+                prev_hist = hists[-1].copy()
+                if not _put_abortable(tpu_q, (s_idx, start_frame, first_local, local_i, buf, got, tv)):
+                    break
+                local_i += got
+            shard_last_h[s_idx] = prev_hist
+        except BaseException as exc:
+            _record_err(exc)
+        finally:
+            if stop_ev.is_set() and proc.poll() is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            rc = proc.wait()
+            err_txt = ""
+            try:
+                err.seek(0)
+                err_txt = err.read().decode(errors="replace")[-1000:]
+            finally:
+                err.close()
+            if rc != 0 and not stop_ev.is_set():
+                _record_err(FFmpegError(f"fast-scan ffmpeg decode failed ({rc}): {err_txt}"))
+
+    def _tpu_dispatch() -> None:
+        prev_meta = None
+        prev_pending = None
+        try:
+            while not stop_ev.is_set():
+                try:
+                    item = tpu_q.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                if item is None:
+                    break
+                s_idx, start_frame, first_local, local_off, buf, got, tv = item
+                next_pending = det.submit_resized_u8_async(buf)
+                if prev_pending is not None:
+                    host_payload = det.fetch_resized_u8_host(prev_pending)
+                    if not _put_abortable(post_q, (prev_meta, host_payload)):
+                        prev_pending = None
+                        break
+                prev_meta = (s_idx, start_frame, first_local, local_off, got, tv)
+                prev_pending = next_pending
+            if prev_pending is not None and not stop_ev.is_set():
+                host_payload = det.fetch_resized_u8_host(prev_pending)
+                _put_abortable(post_q, (prev_meta, host_payload))
+        except BaseException as exc:
+            _record_err(exc)
+        finally:
+            post_q.put(None)
+
+    def _postprocess() -> None:
+        try:
+            while True:
+                item = post_q.get()
+                if item is None:
+                    break
+                if stop_ev.is_set():
+                    continue
+                (s_idx, start_frame, first_local, local_off, got, tv), host_payload = item
+                per_frame = det.decode_host_outputs(host_payload, got, orig_hw)
+                dets_map = shard_dets[s_idx]
+                cuts_set = shard_cuts[s_idx]
+                frames_list = shard_frames[s_idx]
+                for bi in range(got):
+                    li = local_off + bi
+                    src_fi = start_frame + first_local + li * stride
+                    frames_list.append(src_fi)
+                    if tv[bi] > cut_tv and li > 0:
+                        cuts_set.add(src_fi)
+                    kept = [d for d in per_frame[bi] if d.label in (MOSAIC_LABEL, FACE_LABEL)]
+                    if kept:
+                        dets_map[src_fi] = kept
+                if on_batch_done:
+                    on_batch_done(got)
+        except BaseException as exc:
+            _record_err(exc)
+
+    post_t = threading.Thread(target=_postprocess, name="tpu-scan-post", daemon=True)
+    tpu_t = threading.Thread(target=_tpu_dispatch, name="tpu-scan-dispatch", daemon=True)
+    post_t.start()
+    tpu_t.start()
+
+    try:
+        with ThreadPoolExecutor(max_workers=n_shards, thread_name_prefix="tpu-scan-dec") as pool:
+            futs = [pool.submit(_decode_shard, i, sp, sf) for i, (sp, sf) in enumerate(shard_specs)]
+            for f in futs:
+                f.result()
+    finally:
+        tpu_q.put(None)
+        tpu_t.join()
+        post_t.join()
+
+    if errors:
+        raise errors[0]
+
+    return [
+        (shard_dets[i], shard_cuts[i], shard_frames[i], shard_first_h[i], shard_last_h[i])
+        for i in range(n_shards)
+    ]
 
 
 def fast_scan_mosaics(
@@ -779,7 +1000,19 @@ def fast_scan_mosaics(
                 progress(min(100.0, 100.0 * done_total[0] / est_scan), done_total[0], est_scan, eta)
 
     try:
-        if workers == 1:
+        if getattr(det, "backend_used", "") == "jax" and hasattr(det, "submit_resized_u8_async"):
+            shard_results = _fast_scan_shards_async(
+                shard_specs,
+                stride=stride,
+                orig_hw=orig_hw,
+                det=det,
+                cut_tv=cut_tv,
+                ffmpeg=ffmpeg,
+                dec_threads=dec_threads,
+                flt_threads=flt_threads,
+                on_batch_done=_on_batch,
+            )
+        elif workers == 1:
             shard_results = [
                 _scan_one_shard(
                     shard_specs[0][0],

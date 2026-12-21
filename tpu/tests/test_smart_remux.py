@@ -471,3 +471,120 @@ def test_index_extract_encode_concat_roundtrip(tmp_path: Path) -> None:
         capture_output=True, text=True, check=True,
     )
     assert probe_a.stdout.strip() == "aac"
+
+
+def test_grid_sample_nchw_mxu_matches_reference() -> None:
+    """Verify separable MXU NCHW grid_sample matches reference grid_sample_nhwc (zeros, align_corners=False)."""
+    import jax.numpy as jnp
+
+    from tpu.detector_jax import _grid_sample_nchw_mxu
+    from tpu.ops import grid_sample_nhwc
+
+    rng = np.random.default_rng(123)
+    x = jnp.asarray(rng.standard_normal((16, 8, 16, 16)).astype(np.float32))
+    grid = jnp.asarray(rng.uniform(-1.2, 1.2, (16, 20, 2, 2)).astype(np.float32))
+
+    ref = jnp.transpose(
+        grid_sample_nhwc(jnp.transpose(x, (0, 2, 3, 1)), grid, padding_mode="zeros", align_corners=False),
+        (0, 3, 1, 2),
+    )
+    got_chunked = _grid_sample_nchw_mxu(x, grid, chunks=4)
+    got_single = _grid_sample_nchw_mxu(x, grid, chunks=1)
+    np.testing.assert_allclose(np.asarray(got_chunked), np.asarray(ref), atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(np.asarray(got_single), np.asarray(ref), atol=1e-5, rtol=1e-5)
+
+
+def test_rfdetr_seg_head_plan_and_topk_mask_decode() -> None:
+    """Verify RF-DETR seg-head pattern detection and fused top-K packed mask decoding."""
+    from tpu.detector_jax import JaxMosaicDetector, _find_rfdetr_seg_head_plan
+
+    nodes = [
+        ("Conv", ["in", "w"], ["pfeat"], {}),
+        ("Einsum", ["pfeat", "membed"], ["ein_out"], {"equation": b"bchw,bnc->bnhw"}),
+        ("Add", ["ein_out", "seg_bias"], ["masks"], {}),
+    ]
+    assert _find_rfdetr_seg_head_plan(nodes, ["dets", "labels", "masks"]) == (1, 2, "seg_bias")
+    assert _find_rfdetr_seg_head_plan(nodes[:-1], ["dets", "labels", "ein_out"]) == (1, None, None)
+    assert _find_rfdetr_seg_head_plan(nodes[:1], ["dets", "labels", "masks"]) is None
+
+    # Verify packed top-K decode matches reference boolean masks
+    rng = np.random.default_rng(7)
+    n, q, k, hm, wm = 4, 32, 8, 12, 12
+    dets = rng.uniform(0.1, 0.9, (n, q, 4)).astype(np.float32)
+    scores = rng.uniform(0.0, 1.0, (n, q)).astype(np.float32)
+    cls_ids = rng.integers(0, 2, (n, q), dtype=np.int32)
+    keep = scores > 0.85
+    # Top-k indices per frame
+    top_q = np.argsort(-scores, axis=1)[:, :k].astype(np.int32)
+    raw_masks = rng.random((n, k, hm, wm)) > 0.5
+    packed = np.packbits(raw_masks.reshape(n, k, hm * wm), axis=-1)
+
+    det_obj = object.__new__(JaxMosaicDetector)
+    decoded = det_obj._decode_topk_outputs(dets, scores, cls_ids, keep, top_q, packed, n, (100, 200), (hm, wm))
+    assert len(decoded) == n
+    for bi in range(n):
+        qs = np.flatnonzero(keep[bi])
+        assert len(decoded[bi]) == len(qs)
+        slot_map = {int(qv): si for si, qv in enumerate(top_q[bi])}
+        for d, qv in zip(decoded[bi], qs):
+            np.testing.assert_array_equal(d.mask, raw_masks[bi, slot_map[int(qv)]])
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+def test_fast_scan_mosaics_async_dispatcher(tmp_path: Path) -> None:
+    """Verify fast_scan_mosaics central async double-buffered dispatcher matches exact frames & hits."""
+    from tpu.detector_jax import Detection
+    from tpu.smart_remux import fast_scan_mosaics
+
+    src = tmp_path / "async_scan.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-nostdin", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=96x64:rate=10:duration=12",
+            "-c:v", "libx264", "-profile:v", "main", "-pix_fmt", "yuv420p",
+            "-g", "10", "-keyint_min", "10", "-sc_threshold", "0", "-bf", "0",
+            str(src),
+        ],
+        check=True,
+    )
+    idx = index_gops(src)
+    assert idx.compatible and len(idx.gops) == 12
+
+    class _MockAsyncJaxDet:
+        backend_used = "jax"
+        resolution = 64
+        batch_size = 16
+
+        def __init__(self) -> None:
+            self.submitted = 0
+            self.fetched = 0
+
+        def submit_resized_u8_async(self, batch_u8):
+            self.submitted += 1
+            return ("pending", int(batch_u8.shape[0]))
+
+        def fetch_resized_u8_host(self, pending):
+            self.fetched += 1
+            return pending
+
+        def decode_host_outputs(self, host_payload, n, orig_hw):
+            return [[Detection(box=(10, 10, 40, 40), score=0.9, label=0, mask=None)] for _ in range(n)]
+
+    det = _MockAsyncJaxDet()
+    res = fast_scan_mosaics(
+        src,
+        idx,
+        det,
+        stride=2,
+        cut_tv=0.9,
+        gap=4,
+        min_length=2,
+        scan_workers=2,
+        work_dir=tmp_path / "work",
+    )
+    assert res.n_scanned == idx.total_frames // 2
+    assert det.submitted == det.fetched and det.submitted > 0
+    assert len(res.detections_by_src_frame) == res.n_scanned
+    assert len(res.dirty_intervals) >= 1
+    assert not (tmp_path / "work" / "scan_shards").exists()
+
