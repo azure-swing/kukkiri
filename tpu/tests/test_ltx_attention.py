@@ -348,3 +348,160 @@ def test_pallas_qkv_norm_rope_pad_and_q_norm_match_reference():
     sc_ref = ma[:, 0, :, :] * (1.0 / 127.0)
     np.testing.assert_array_equal(np.asarray(q_got), np.asarray(q_ref_i8))
     np.testing.assert_allclose(np.asarray(sc_got), np.asarray(sc_ref), atol=1e-6, rtol=1e-6)
+
+
+def test_pallas_gelu_quant_btd_matches_reference():
+    """Verify Pallas fused gelu_tanh + per-token INT8 quant matches reference in 3D and 2D."""
+    from tpu.ltx_attention import pallas_gelu_quant_btd
+    from tpu.ops import gelu_tanh, quantize_activations_i8
+
+    rng = np.random.default_rng(101)
+    h3 = jnp.asarray(rng.standard_normal((1, 192, 512)).astype(np.float32), jnp.bfloat16)
+    q_got, sc_got = pallas_gelu_quant_btd(h3, bt=64, interpret=True)
+
+    y_ref = gelu_tanh(h3.astype(jnp.float32))
+    q_ref, sc_ref = quantize_activations_i8(y_ref)
+    assert q_got.shape == q_ref.shape and q_got.dtype == jnp.int8
+    assert sc_got.shape == sc_ref.shape and sc_got.dtype == jnp.float32
+    np.testing.assert_allclose(np.asarray(sc_got), np.asarray(sc_ref), atol=1e-5, rtol=1e-5)
+    assert int(np.max(np.abs(np.asarray(q_got, dtype=np.int32) - np.asarray(q_ref, dtype=np.int32)))) <= 1
+
+    # 2D input path (used when _feed_forward tiles via lax.map)
+    q2, sc2 = pallas_gelu_quant_btd(h3[0], bt=64, interpret=True)
+    np.testing.assert_array_equal(np.asarray(q2), np.asarray(q_got[0]))
+    np.testing.assert_array_equal(np.asarray(sc2), np.asarray(sc_got[0]))
+
+
+@pytest.mark.parametrize(
+    "has_delta,has_gate,has_adaln",
+    [
+        (False, False, True),   # Site 1: pre-attn1
+        (True, True, True),     # Site 2 & 3 with cross_attention_adaln=True
+        (True, True, False),    # Site 2 with cross_attention_adaln=False
+        (True, False, True),    # Site 3 with cross_attention_adaln=False
+    ],
+)
+def test_pallas_adaln_rmsnorm_quant_non_aligned_bounds(has_delta, has_gate, has_adaln):
+    """Verify fused [residual+gate]+RMSNorm+3-seg AdaLN+INT8 quant with non-128-aligned n_lead/n_tgt."""
+    from tpu.ltx_attention import pallas_adaln_rmsnorm_quant_btd
+    from tpu.ops import quantize_activations_i8, rms_norm
+
+    rng = np.random.default_rng(102)
+    b, t, d = 1, 384, 256
+    # Deliberately non-multiples of bt=128 to exercise intra-tile row masking
+    n_lead, n_tgt = 53, 197
+    x = jnp.asarray(rng.standard_normal((b, t, d)).astype(np.float32), jnp.bfloat16)
+    delta = jnp.asarray(rng.standard_normal((b, t, d)).astype(np.float32), jnp.bfloat16) if has_delta else None
+    k_mod = int(has_gate) + (2 if has_adaln else 0)
+    sst_3 = jnp.asarray((rng.standard_normal((b, 3, k_mod, d)) * 0.2).astype(np.float32), jnp.bfloat16)
+
+    res = pallas_adaln_rmsnorm_quant_btd(
+        x,
+        sst_3,
+        n_lead=n_lead,
+        n_tgt=n_tgt,
+        delta=delta,
+        has_gate=has_gate,
+        has_adaln=has_adaln,
+        norm_eps=1e-6,
+        bt=128,
+        interpret=True,
+    )
+
+    row_idx = jnp.arange(t, dtype=jnp.int32)
+    is_lead = (row_idx < n_lead)[None, :, None]
+    is_ref = (row_idx >= n_tgt)[None, :, None]
+
+    def sel(slot):
+        return jnp.where(is_ref, sst_3[:, 2:3, slot], jnp.where(is_lead, sst_3[:, 0:1, slot], sst_3[:, 1:2, slot]))
+
+    slot = 0
+    if has_delta:
+        if has_gate:
+            x_ref = (x.astype(jnp.float32) + delta.astype(jnp.float32) * sel(slot).astype(jnp.float32)).astype(x.dtype)
+            slot += 1
+        else:
+            x_ref = (x.astype(jnp.float32) + delta.astype(jnp.float32)).astype(x.dtype)
+        x_got, q_got, sc_got = res
+        np.testing.assert_array_equal(np.asarray(x_got), np.asarray(x_ref))
+    else:
+        x_ref = x
+        q_got, sc_got = res
+
+    xf = x_ref.astype(jnp.float32)
+    xn_f32 = xf * jax.lax.rsqrt(jnp.mean(xf * xf, axis=-1, keepdims=True) + 1e-6)
+    if has_adaln:
+        y_ref = xn_f32 * (1.0 + sel(slot + 1).astype(jnp.float32)) + sel(slot).astype(jnp.float32)
+    else:
+        y_ref = xn_f32
+    q_ref, sc_ref = quantize_activations_i8(y_ref)
+    np.testing.assert_allclose(np.asarray(sc_got), np.asarray(sc_ref), atol=1e-5, rtol=1e-5)
+    assert int(np.max(np.abs(np.asarray(q_got, dtype=np.int32) - np.asarray(q_ref, dtype=np.int32)))) <= 1
+
+
+def test_pallas_qkv_gate_and_half_rope_match_reference():
+    """Verify fused QKV+gate, half-length RoPE wrapping, Q+gate, and precomputed gates."""
+    from tpu.ltx_attention import (
+        pallas_gate_quant_bhtd_to_btd,
+        pallas_q_norm_bhtd,
+        pallas_qkv_norm_rope_pad,
+    )
+    from tpu.ltx_transformer import _prepare_rope_cs_bthd
+    from tpu.ops import rms_norm
+
+    rng = np.random.default_rng(103)
+    b, t, t_pad, h, d = 1, 256, 384, 8, 128
+    inner = h * d
+    gate_pad = 128
+    qkv = jnp.asarray(rng.standard_normal((b, t, 3 * inner)).astype(np.float32), jnp.bfloat16)
+    gl = jnp.asarray(rng.standard_normal((b, t, h)).astype(np.float32), jnp.bfloat16)
+    gl_pad = jnp.pad(gl, ((0, 0), (0, 0), (0, gate_pad - h)))
+    qkv_gate = jnp.concatenate([qkv, gl_pad], axis=-1)
+
+    q_nw = jnp.asarray(rng.standard_normal((inner,)).astype(np.float32), jnp.bfloat16)
+    k_nw = jnp.asarray(rng.standard_normal((inner,)).astype(np.float32), jnp.bfloat16)
+    cos = jnp.asarray(rng.standard_normal((b, t // 2, h, d // 2)).astype(np.float32))
+    sin = jnp.asarray(rng.standard_normal((b, t // 2, h, d // 2)).astype(np.float32))
+
+    # Half-length cs_bthd (no doubling since t // 2 == 128 is divisible by bt=128)
+    cs_half = _prepare_rope_cs_bthd((cos, sin), t, jnp.float32, "split", d, use_bf16=False)
+    assert cs_half is not None and cs_half.shape == (b, t // 2, h, d)
+
+    qh, kh, vh, gates_128 = pallas_qkv_norm_rope_pad(
+        qkv_gate, q_nw, k_nw, cs_half, t_pad, heads=h, norm_eps=1e-6, fp32_rope=True, has_gate=True, bt=128, interpret=True
+    )
+    q_ref, k_ref, v_ref = jnp.split(qkv, 3, axis=-1)
+    qh_ref = jnp.pad(
+        jnp.swapaxes(apply_rope(rms_norm(q_ref, q_nw, eps=1e-6), cos, sin, "split", h).reshape(b, t, h, d), 1, 2),
+        ((0, 0), (0, 0), (0, t_pad - t), (0, 0)),
+    )
+    kh_ref = jnp.pad(
+        jnp.swapaxes(apply_rope(rms_norm(k_ref, k_nw, eps=1e-6), cos, sin, "split", h).reshape(b, t, h, d), 1, 2),
+        ((0, 0), (0, 0), (0, t_pad - t), (0, 0)),
+    )
+    vh_ref = jnp.pad(jnp.swapaxes(v_ref.reshape(b, t, h, d), 1, 2), ((0, 0), (0, 0), (0, t_pad - t), (0, 0)))
+    gates_ref = (2.0 * jax.nn.sigmoid(gl.astype(jnp.float32))).astype(jnp.bfloat16)
+
+    np.testing.assert_allclose(np.asarray(qh.astype(jnp.float32)), np.asarray(qh_ref.astype(jnp.float32)), atol=0.02, rtol=0.01)
+    np.testing.assert_allclose(np.asarray(kh.astype(jnp.float32)), np.asarray(kh_ref.astype(jnp.float32)), atol=0.02, rtol=0.01)
+    np.testing.assert_array_equal(np.asarray(vh), np.asarray(vh_ref))
+    np.testing.assert_array_equal(np.asarray(gates_128[:, :, :h]), np.asarray(gates_ref))
+
+    # Cross-attention Q+gate fused kernel
+    q_gate = jnp.concatenate([q_ref, gl_pad], axis=-1)
+    cq_got, cg_got = pallas_q_norm_bhtd(q_gate, q_nw, heads=h, norm_eps=1e-6, has_gate=True, bt=128, interpret=True)
+    cq_ref = jnp.swapaxes(rms_norm(q_ref, q_nw, eps=1e-6).reshape(b, t, h, d), 1, 2)
+    np.testing.assert_allclose(np.asarray(cq_got.astype(jnp.float32)), np.asarray(cq_ref.astype(jnp.float32)), atol=0.02, rtol=0.01)
+    np.testing.assert_array_equal(np.asarray(cg_got[:, :, :h]), np.asarray(gates_ref))
+
+    # Precomputed gates_128 path in pallas_gate_quant_bhtd_to_btd
+    out_pad = jnp.asarray(rng.standard_normal((b, h, t_pad, d)).astype(np.float32), jnp.bfloat16)
+    mask_bt = (jnp.arange(t) < 200)[None, :]
+    q_pre, sc_pre = pallas_gate_quant_bhtd_to_btd(
+        out_pad, gates_128, t, active_mask_bt=mask_bt, gates_precomputed=True, bt=128, interpret=True
+    )
+    q_raw, sc_raw = pallas_gate_quant_bhtd_to_btd(
+        out_pad, gl, t, active_mask_bt=mask_bt, gates_precomputed=False, bt=128, interpret=True
+    )
+    np.testing.assert_array_equal(np.asarray(q_pre), np.asarray(q_raw))
+    np.testing.assert_array_equal(np.asarray(sc_pre), np.asarray(sc_raw))

@@ -31,7 +31,9 @@ from tpu.ltx_attention import (
     flash_attention_bhtd,
     flash_attention_prepadded,
     ltx_attention,
+    pallas_adaln_rmsnorm_quant_btd,
     pallas_gate_quant_bhtd_to_btd,
+    pallas_gelu_quant_btd,
     pallas_q_norm_bhtd,
     pallas_qkv_norm_rope_pad,
     prepare_flash_state,
@@ -389,16 +391,23 @@ def _prepare_rope_cs_bthd(
     head_dim: int,
     *,
     use_bf16: bool = True,
+    bt: int = 128,
 ) -> jax.Array | None:
-    """Hoist packed, pre-mirrored ``(B, T, H, 128)`` ``[cos, sin]`` for Pallas QKV+Norm+RoPE+Pad."""
+    """Hoist packed ``(B, L, H, 128)`` ``[cos, sin]`` for Pallas QKV+Norm+RoPE+Pad.
+
+    When ``L`` evenly divides ``seq_len`` and is a multiple of ``bt`` (e.g. half-length
+    IC-LoRA reference/target mirroring), keeps ``cs`` at half length so Pallas wraps via
+    ``ti % n_cs`` and halves RoPE HBM reads across all 48 layers.
+    """
     if rope_type != "split" or head_dim != 128:
         return None
     cos, sin = pe  # (B, L, H, 64)
     rope_dtype = dtype if use_bf16 else jnp.float32
     cs = jnp.concatenate([cos.astype(rope_dtype), sin.astype(rope_dtype)], axis=-1)
-    reps = seq_len // cs.shape[1]
-    if reps > 1:
-        cs = jnp.concatenate([cs] * reps, axis=1)
+    if cs.shape[1] != seq_len and (cs.shape[1] % bt != 0 or seq_len % cs.shape[1] != 0):
+        reps = seq_len // cs.shape[1]
+        if reps > 1:
+            cs = jnp.concatenate([cs] * reps, axis=1)
     return cs
 
 
@@ -433,17 +442,30 @@ def _attention_block(
     rope_bhtd: tuple[jax.Array, jax.Array] | None = None,
     rope_cs_bthd: jax.Array | None = None,
     flash_state=None,
+    prequant: tuple[jax.Array, jax.Array] | None = None,
 ) -> jax.Array:
     ctx = x if context is None else context
     b, t, inner_dim = x.shape
     head_dim = inner_dim // heads
 
-    # In W8A8 mode, quantize `x` once when shared across QKV/Q and gate_logits (or unfused Q/K/V)
-    x_prequant: tuple[jax.Array, jax.Array] | None = None
-    if quant_mode == "w8a8" and (b * t) > 16:
-        x_q_key = "to_qkv" if (context is None and "to_qkv" in p) else "to_q"
+    has_qkv_gate = context is None and "to_qkv_gate" in p
+    has_q_gate = "to_q_gate" in p
+    has_gate = has_qkv_gate or has_q_gate or ("to_gate_logits" in p)
+
+    # In W8A8 mode, reuse pre-quantized `(q_x, act_scale)` from fused AdaLN+RMSNorm+Quant,
+    # or quantize `x` once when shared across QKV/Q and separate gate_logits (or unfused Q/K/V).
+    x_prequant: tuple[jax.Array, jax.Array] | None = prequant if quant_mode == "w8a8" else None
+    if x_prequant is None and quant_mode == "w8a8" and (b * t) > 16:
+        if has_qkv_gate:
+            x_q_key = "to_qkv_gate"
+        elif context is None and "to_qkv" in p:
+            x_q_key = "to_qkv"
+        elif has_q_gate:
+            x_q_key = "to_q_gate"
+        else:
+            x_q_key = "to_q"
         x_quant_count = int("weight_scale" in p[x_q_key])
-        if context is None and "to_qkv" not in p:
+        if context is None and not has_qkv_gate and "to_qkv" not in p:
             x_quant_count += int("weight_scale" in p.get("to_k", {})) + int("weight_scale" in p.get("to_v", {}))
         if "to_gate_logits" in p and "weight_scale" in p["to_gate_logits"]:
             x_quant_count += 1
@@ -461,25 +483,47 @@ def _attention_block(
     use_pallas_gate_quant = (
         use_pallas_qkv
         and heads <= 128
-        and "to_gate_logits" in p
+        and has_gate
         and quant_mode == "w8a8"
         and "weight_scale" in p["to_out"]
         and (b * t) > 16
     )
     out_raw_bhtd: jax.Array | None = None
     out_raw_mask: jax.Array | None = None
-    if use_pallas_qkv and context is None and "to_qkv" in p and rope_cs_bthd is not None and (t + flash_state[0]) % 128 == 0:
-        qkv = _qlinear(x, p["to_qkv"], quant_mode, prequant=x_prequant)
-        qh, kh, vh = pallas_qkv_norm_rope_pad(
-            qkv,
-            p["q_norm"],
-            p["k_norm"],
-            rope_cs_bthd,
-            t + flash_state[0],
-            heads=heads,
-            norm_eps=norm_eps,
-            fp32_rope=True,
-        )
+    fused_gates_128: jax.Array | None = None
+    fused_gate_logits: jax.Array | None = None
+
+    if (
+        use_pallas_qkv
+        and context is None
+        and (has_qkv_gate or "to_qkv" in p)
+        and rope_cs_bthd is not None
+        and (t + flash_state[0]) % 128 == 0
+    ):
+        qkv_proj = _qlinear(x, p["to_qkv_gate" if has_qkv_gate else "to_qkv"], quant_mode, prequant=x_prequant)
+        if has_qkv_gate:
+            qh, kh, vh, fused_gates_128 = pallas_qkv_norm_rope_pad(
+                qkv_proj,
+                p["q_norm"],
+                p["k_norm"],
+                rope_cs_bthd,
+                t + flash_state[0],
+                heads=heads,
+                norm_eps=norm_eps,
+                fp32_rope=True,
+                has_gate=True,
+            )
+        else:
+            qh, kh, vh = pallas_qkv_norm_rope_pad(
+                qkv_proj,
+                p["q_norm"],
+                p["k_norm"],
+                rope_cs_bthd,
+                t + flash_state[0],
+                heads=heads,
+                norm_eps=norm_eps,
+                fp32_rope=True,
+            )
         if use_pallas_gate_quant:
             from jax.experimental.pallas.ops.tpu.flash_attention import flash_attention
 
@@ -492,8 +536,13 @@ def _attention_block(
         else:
             out_bhtd = flash_attention_prepadded(qh, kh, vh, t, flash_state)
     elif use_pallas_qkv and "cached_kv" in p and flash_state[0] == 0 and flash_state[1] == 0:
-        q = _qlinear(x, p["to_q"], quant_mode, prequant=x_prequant)
-        qh = pallas_q_norm_bhtd(q, p["q_norm"], heads=heads, norm_eps=norm_eps)
+        q_proj = _qlinear(x, p["to_q_gate" if has_q_gate else "to_q"], quant_mode, prequant=x_prequant)
+        if has_q_gate:
+            qh, fused_gates_128 = pallas_q_norm_bhtd(
+                q_proj, p["q_norm"], heads=heads, norm_eps=norm_eps, has_gate=True
+            )
+        else:
+            qh = pallas_q_norm_bhtd(q_proj, p["q_norm"], heads=heads, norm_eps=norm_eps)
         kh, vh = p["cached_kv"]
         if use_pallas_gate_quant:
             from jax.experimental.pallas.ops.tpu.flash_attention import flash_attention
@@ -506,18 +555,39 @@ def _attention_block(
         else:
             out_bhtd = flash_attention_prepadded(qh, kh, vh, t, flash_state)
     elif flash_state is not None:
-        if context is None and "to_qkv" in p:
+        if has_qkv_gate:
+            qkv_g = _qlinear(x, p["to_qkv_gate"], quant_mode, prequant=x_prequant)
+            q = qkv_g[..., :inner_dim]
+            k = qkv_g[..., inner_dim : 2 * inner_dim]
+            v = qkv_g[..., 2 * inner_dim : 3 * inner_dim]
+            fused_gate_logits = qkv_g[..., 3 * inner_dim : 3 * inner_dim + heads]
+        elif context is None and "to_qkv" in p:
             qkv = _qlinear(x, p["to_qkv"], quant_mode, prequant=x_prequant)
             q, k, v = jnp.split(qkv, 3, axis=-1)
         elif "cached_kv" in p:
-            q = _qlinear(x, p["to_q"], quant_mode, prequant=x_prequant)
+            if has_q_gate:
+                qg = _qlinear(x, p["to_q_gate"], quant_mode, prequant=x_prequant)
+                q = qg[..., :inner_dim]
+                fused_gate_logits = qg[..., inner_dim : inner_dim + heads]
+            else:
+                q = _qlinear(x, p["to_q"], quant_mode, prequant=x_prequant)
             k, v = p["cached_kv"]
         elif "to_kv" in p:
-            q = _qlinear(x, p["to_q"], quant_mode, prequant=x_prequant)
+            if has_q_gate:
+                qg = _qlinear(x, p["to_q_gate"], quant_mode, prequant=x_prequant)
+                q = qg[..., :inner_dim]
+                fused_gate_logits = qg[..., inner_dim : inner_dim + heads]
+            else:
+                q = _qlinear(x, p["to_q"], quant_mode, prequant=x_prequant)
             kv = _qlinear(ctx, p["to_kv"], quant_mode)
             k, v = jnp.split(kv, 2, axis=-1)
         else:
-            q = _qlinear(x, p["to_q"], quant_mode, prequant=x_prequant)
+            if has_q_gate:
+                qg = _qlinear(x, p["to_q_gate"], quant_mode, prequant=x_prequant)
+                q = qg[..., :inner_dim]
+                fused_gate_logits = qg[..., inner_dim : inner_dim + heads]
+            else:
+                q = _qlinear(x, p["to_q"], quant_mode, prequant=x_prequant)
             ctx_prequant = x_prequant if context is None else None
             k = _qlinear(ctx, p["to_k"], quant_mode, prequant=ctx_prequant)
             v = _qlinear(ctx, p["to_v"], quant_mode, prequant=ctx_prequant)
@@ -547,10 +617,23 @@ def _attention_block(
         out_bhtd = None
 
     if out_raw_bhtd is not None:
-        gate_logits = _qlinear(x, p["to_gate_logits"], quant_mode, prequant=x_prequant)
-        q_btd, act_sc = pallas_gate_quant_bhtd_to_btd(
-            out_raw_bhtd, gate_logits, t, active_mask_bt=out_raw_mask
-        )
+        if fused_gates_128 is not None:
+            q_btd, act_sc = pallas_gate_quant_bhtd_to_btd(
+                out_raw_bhtd,
+                fused_gates_128,
+                t,
+                active_mask_bt=out_raw_mask,
+                gates_precomputed=True,
+            )
+        else:
+            gate_logits = (
+                fused_gate_logits
+                if fused_gate_logits is not None
+                else _qlinear(x, p["to_gate_logits"], quant_mode, prequant=x_prequant)
+            )
+            q_btd, act_sc = pallas_gate_quant_bhtd_to_btd(
+                out_raw_bhtd, gate_logits, t, active_mask_bt=out_raw_mask
+            )
         return quantized_linear_prequant(
             q_btd,
             act_sc,
@@ -561,8 +644,14 @@ def _attention_block(
         )
 
     if out_bhtd is not None:
-        if "to_gate_logits" in p:
-            gate_logits = _qlinear(x, p["to_gate_logits"], quant_mode, prequant=x_prequant)  # (B, T, H)
+        if fused_gates_128 is not None:
+            out_bhtd = out_bhtd * jnp.swapaxes(fused_gates_128[..., :heads], 1, 2)[..., None]
+        elif has_gate:
+            gate_logits = (
+                fused_gate_logits
+                if fused_gate_logits is not None
+                else _qlinear(x, p["to_gate_logits"], quant_mode, prequant=x_prequant)
+            )
             gates = 2.0 * jax.nn.sigmoid(gate_logits.astype(jnp.float32)).astype(out_bhtd.dtype)
             out_bhtd = out_bhtd * jnp.swapaxes(gates, 1, 2)[..., None]
         if quant_mode == "w8a8" and "weight_scale" in p["to_out"] and (b * t) > 16:
@@ -584,18 +673,39 @@ def _attention_block(
         out = jnp.swapaxes(out_bhtd, 1, 2).reshape(b, t, inner_dim)
         return _qlinear(out, p["to_out"], quant_mode)
 
-    if context is None and "to_qkv" in p:
+    if has_qkv_gate:
+        qkv_g = _qlinear(x, p["to_qkv_gate"], quant_mode, prequant=x_prequant)
+        q = qkv_g[..., :inner_dim]
+        k = qkv_g[..., inner_dim : 2 * inner_dim]
+        v = qkv_g[..., 2 * inner_dim : 3 * inner_dim]
+        fused_gate_logits = qkv_g[..., 3 * inner_dim : 3 * inner_dim + heads]
+    elif context is None and "to_qkv" in p:
         qkv = _qlinear(x, p["to_qkv"], quant_mode, prequant=x_prequant)
         q, k, v = jnp.split(qkv, 3, axis=-1)
     elif "cached_kv" in p:
-        q = _qlinear(x, p["to_q"], quant_mode, prequant=x_prequant)
+        if has_q_gate:
+            qg = _qlinear(x, p["to_q_gate"], quant_mode, prequant=x_prequant)
+            q = qg[..., :inner_dim]
+            fused_gate_logits = qg[..., inner_dim : inner_dim + heads]
+        else:
+            q = _qlinear(x, p["to_q"], quant_mode, prequant=x_prequant)
         k, v = p["cached_kv"]
     elif "to_kv" in p:
-        q = _qlinear(x, p["to_q"], quant_mode, prequant=x_prequant)
+        if has_q_gate:
+            qg = _qlinear(x, p["to_q_gate"], quant_mode, prequant=x_prequant)
+            q = qg[..., :inner_dim]
+            fused_gate_logits = qg[..., inner_dim : inner_dim + heads]
+        else:
+            q = _qlinear(x, p["to_q"], quant_mode, prequant=x_prequant)
         kv = _qlinear(ctx, p["to_kv"], quant_mode)
         k, v = jnp.split(kv, 2, axis=-1)
     else:
-        q = _qlinear(x, p["to_q"], quant_mode, prequant=x_prequant)
+        if has_q_gate:
+            qg = _qlinear(x, p["to_q_gate"], quant_mode, prequant=x_prequant)
+            q = qg[..., :inner_dim]
+            fused_gate_logits = qg[..., inner_dim : inner_dim + heads]
+        else:
+            q = _qlinear(x, p["to_q"], quant_mode, prequant=x_prequant)
         ctx_prequant = x_prequant if context is None else None
         k = _qlinear(ctx, p["to_k"], quant_mode, prequant=ctx_prequant)
         v = _qlinear(ctx, p["to_v"], quant_mode, prequant=ctx_prequant)
@@ -618,8 +728,12 @@ def _attention_block(
 
     out = ltx_attention(qh, kh, vh, valid_tokens=valid_tokens, backend=backend)
 
-    if "to_gate_logits" in p:
-        gate_logits = _qlinear(x, p["to_gate_logits"], quant_mode, prequant=x_prequant)  # (B, T, H)
+    if has_gate:
+        gate_logits = (
+            fused_gate_logits
+            if fused_gate_logits is not None
+            else _qlinear(x, p["to_gate_logits"], quant_mode, prequant=x_prequant)
+        )
         gates = 2.0 * jax.nn.sigmoid(gate_logits.astype(jnp.float32)).astype(out.dtype)
         out = out * gates[..., None]
 
@@ -642,20 +756,49 @@ def _select_mod(
     return jnp.where(is_ref, seg2, jnp.where(is_lead, seg0, seg1))
 
 
-def _feed_forward(x, bp, quant_mode: QuantMode, *, max_tokens: int = 8192):
+def _feed_forward(
+    x,
+    bp,
+    quant_mode: QuantMode,
+    *,
+    max_tokens: int = 8192,
+    prequant: tuple[jax.Array, jax.Array] | None = None,
+):
     """Keep the 4x expanded FFN and FP32 dot outputs local to a token tile.
 
     A normal 512px clip (6656 tokens) uses one pair of matmuls. Full-frame
     video is split into nearly equal MXU-aligned tiles to bound live storage.
+    On TPU W8A8, fuses ``gelu_tanh + per-token INT8 quant`` in Pallas VMEM to
+    eliminate the second 218 MB/layer HBM read of the 4x expanded hidden state.
     """
-    def project(block):
-        h = gelu_tanh(_qlinear(block, bp["ff_in"], quant_mode))
+    use_pallas_ffn = (
+        quant_mode == "w8a8"
+        and jax.default_backend() == "tpu"
+        and "weight_scale" in bp["ff_out"]
+        and bp["ff_out"]["weight"].shape[0] % 128 == 0
+        and os.environ.get("KUKKIRI_PALLAS_FFN") != "0"
+    )
+
+    def project(block, block_prequant=None):
+        h_raw = _qlinear(block, bp["ff_in"], quant_mode, prequant=block_prequant)
+        t_blk = h_raw.shape[-2]
+        if use_pallas_ffn and t_blk % 64 == 0 and math.prod(h_raw.shape[:-1]) > 16:
+            q_h, sc_h = pallas_gelu_quant_btd(h_raw, bt=64)
+            return quantized_linear_prequant(
+                q_h,
+                sc_h,
+                bp["ff_out"]["weight"],
+                bp["ff_out"]["weight_scale"],
+                bp["ff_out"].get("bias"),
+                out_dtype=h_raw.dtype,
+            )
+        h = gelu_tanh(h_raw)
         return _qlinear(h, bp["ff_out"], quant_mode)
 
     b, t, d = x.shape
     n = b * t
     if n <= max_tokens:
-        return project(x)
+        return project(x, prequant)
     tiles = math.ceil(n / max_tokens)
     step = math.ceil(n / (tiles * 256)) * 256
     padded = jnp.pad(x.reshape(n, d), ((0, tiles * step - n), (0, 0)))
@@ -670,6 +813,7 @@ def _transformer_block_forward(
     context: jax.Array,
     ts_mod: jax.Array,
     ts_masks: tuple[jax.Array, jax.Array] | None,
+    ts_bounds: tuple[int, int] | None,
     prompt_ts: jax.Array | None,
     pe: tuple[jax.Array, jax.Array],
     cfg: LtxTransformerConfig,
@@ -683,6 +827,126 @@ def _transformer_block_forward(
     """Single video transformer block forward (scanned 48x via ``jax.lax.scan``)."""
     # ts_mod: either dense (B, T, num_ada, D) or compact 3-segment (B, 3, num_ada, D)
     sst = bp["scale_shift_table"].astype(x.dtype)[None, None, :, :] + ts_mod.astype(x.dtype)
+    b, t, d = x.shape
+
+    use_pallas_adaln = (
+        quant_mode == "w8a8"
+        and ts_bounds is not None
+        and jax.default_backend() == "tpu"
+        and t % 128 == 0
+        and d % 128 == 0
+        and (b * t) > 16
+        and os.environ.get("KUKKIRI_PALLAS_ADALN") != "0"
+    )
+
+    if use_pallas_adaln:
+        n_lead, n_tgt = ts_bounds
+        # 1. Self-attention: fused RMSNorm + AdaLN + INT8 quant
+        q_msa, sc_msa = pallas_adaln_rmsnorm_quant_btd(
+            x,
+            sst[:, :, 0:2, :],
+            n_lead=n_lead,
+            n_tgt=n_tgt,
+            delta=None,
+            has_gate=False,
+            has_adaln=True,
+            norm_eps=cfg.norm_eps,
+        )
+        msa_out = _attention_block(
+            x,
+            None,
+            bp["attn1"],
+            heads=cfg.num_attention_heads,
+            norm_eps=cfg.norm_eps,
+            rope_type=cfg.rope_type,
+            quant_mode=quant_mode,
+            pe=pe,
+            valid_tokens=valid_tokens,
+            backend=cfg.attention_backend,
+            rope_bhtd=rope_bhtd,
+            rope_cs_bthd=rope_cs_bthd,
+            flash_state=self_flash_state,
+            prequant=(q_msa, sc_msa),
+        )
+
+        # 2. Text cross-attention: fused residual + gate_msa + RMSNorm + optional CA-AdaLN + INT8 quant
+        if cfg.cross_attention_adaln:
+            sst_ca = jnp.concatenate([sst[:, :, 2:3, :], sst[:, :, 6:8, :]], axis=2)
+            x, q_ca, sc_ca = pallas_adaln_rmsnorm_quant_btd(
+                x,
+                sst_ca,
+                n_lead=n_lead,
+                n_tgt=n_tgt,
+                delta=msa_out,
+                has_gate=True,
+                has_adaln=True,
+                norm_eps=cfg.norm_eps,
+            )
+            kv_in = context
+            if "cached_kv" not in bp["attn2"]:
+                kv_in = _modulate_prompt(context, bp["prompt_scale_shift_table"], prompt_ts)
+            ca_out = _attention_block(
+                x,
+                kv_in,
+                bp["attn2"],
+                heads=cfg.num_attention_heads,
+                norm_eps=cfg.norm_eps,
+                rope_type=cfg.rope_type,
+                quant_mode=quant_mode,
+                backend=cfg.attention_backend,
+                flash_state=cross_flash_state,
+                prequant=(q_ca, sc_ca),
+            )
+            # 3. Feed-forward: fused residual + gate_ca + RMSNorm + MLP AdaLN + INT8 quant
+            sst_mlp = jnp.concatenate([sst[:, :, 8:9, :], sst[:, :, 3:5, :]], axis=2)
+            x, q_mlp, sc_mlp = pallas_adaln_rmsnorm_quant_btd(
+                x,
+                sst_mlp,
+                n_lead=n_lead,
+                n_tgt=n_tgt,
+                delta=ca_out,
+                has_gate=True,
+                has_adaln=True,
+                norm_eps=cfg.norm_eps,
+            )
+        else:
+            x, q_ca, sc_ca = pallas_adaln_rmsnorm_quant_btd(
+                x,
+                sst[:, :, 2:3, :],
+                n_lead=n_lead,
+                n_tgt=n_tgt,
+                delta=msa_out,
+                has_gate=True,
+                has_adaln=False,
+                norm_eps=cfg.norm_eps,
+            )
+            ca_out = _attention_block(
+                x,
+                context,
+                bp["attn2"],
+                heads=cfg.num_attention_heads,
+                norm_eps=cfg.norm_eps,
+                rope_type=cfg.rope_type,
+                quant_mode=quant_mode,
+                backend=cfg.attention_backend,
+                flash_state=cross_flash_state,
+                prequant=(q_ca, sc_ca),
+            )
+            x, q_mlp, sc_mlp = pallas_adaln_rmsnorm_quant_btd(
+                x,
+                sst[:, :, 3:5, :],
+                n_lead=n_lead,
+                n_tgt=n_tgt,
+                delta=ca_out,
+                has_gate=False,
+                has_adaln=True,
+                norm_eps=cfg.norm_eps,
+            )
+
+        gate_mlp = _select_mod(sst, 5, ts_masks)
+        x = x + _feed_forward(x, bp, quant_mode, prequant=(q_mlp, sc_mlp)) * gate_mlp
+        return x
+
     shift_msa = _select_mod(sst, 0, ts_masks)
     scale_msa = _select_mod(sst, 1, ts_masks)
     gate_msa = _select_mod(sst, 2, ts_masks)
@@ -783,8 +1047,13 @@ def ltx_video_forward(
         x = x + kf * params["keyframes_abs_pos_embedding"].astype(dtype)
 
     # Per-token AdaLN-Single timestep modulation (compact 3-segment fast path or dense fallback)
+    ts_bounds: tuple[int, int] | None = None
     if ts_segments is not None:
-        ts_values_3, is_lead, is_ref = ts_segments
+        if len(ts_segments) == 5:
+            ts_values_3, is_lead, is_ref, n_lead_val, n_tgt_val = ts_segments
+            ts_bounds = (int(n_lead_val), int(n_tgt_val))
+        else:
+            ts_values_3, is_lead, is_ref = ts_segments
         scaled_ts = (ts_values_3 * cfg.timestep_scale_multiplier).reshape(-1)
         ts_mod_flat, emb_ts_flat = apply_adaln_single(scaled_ts, params["adaln_single"], dtype)
         ts_mod = ts_mod_flat.reshape(b, 3, cfg.adaln_coeff, cfg.inner_dim)
@@ -852,6 +1121,7 @@ def ltx_video_forward(
             context=ctx,
             ts_mod=ts_mod,
             ts_masks=ts_masks,
+            ts_bounds=ts_bounds,
             prompt_ts=prompt_ts,
             pe=pe,
             cfg=cfg,
@@ -1199,6 +1469,41 @@ def _stack_host_blocks_to_device(
                 result["weight"], result["weight_scale"],
                 result.pop("lora_A"), result.pop("lora_B"), np.float32(strength),
             ))
+        if "to_gate_logits" in result:
+            base_key = "to_qkv" if "to_qkv" in result else ("to_q" if "to_q" in result else None)
+            if base_key is not None:
+                base_p = result[base_key]
+                gate_p = result["to_gate_logits"]
+                if (
+                    ("weight_scale" in base_p) == ("weight_scale" in gate_p)
+                    and ("bias" in base_p) == ("bias" in gate_p)
+                    and base_p["weight"].dtype == gate_p["weight"].dtype
+                ):
+                    g_cols = gate_p["weight"].shape[-1]
+                    g_pad = (-g_cols) % 128
+                    g_w = gate_p["weight"]
+                    if g_pad:
+                        g_w = jnp.pad(g_w, ((0, 0), (0, 0), (0, g_pad)))
+                    fused_p: dict[str, Any] = {
+                        "weight": jax.block_until_ready(jnp.concatenate([base_p["weight"], g_w], axis=-1)),
+                    }
+                    if "weight_scale" in base_p:
+                        g_sc = gate_p["weight_scale"]
+                        if g_pad:
+                            g_sc = jnp.pad(g_sc, ((0, 0), (0, g_pad)), constant_values=1.0)
+                        fused_p["weight_scale"] = jax.block_until_ready(
+                            jnp.concatenate([base_p["weight_scale"], g_sc], axis=-1)
+                        )
+                    if "bias" in base_p:
+                        g_b = gate_p["bias"]
+                        if g_pad:
+                            g_b = jnp.pad(g_b, ((0, 0), (0, g_pad)))
+                        fused_p["bias"] = jax.block_until_ready(
+                            jnp.concatenate([base_p["bias"], g_b], axis=-1)
+                        )
+                    result.pop(base_key)
+                    result.pop("to_gate_logits")
+                    result[f"{base_key}_gate"] = fused_p
         return result
     raise TypeError(f"Unsupported block leaf type: {type(sample)}")
 
@@ -1358,6 +1663,38 @@ def build_abstract_ltx_params(
         blk0["prompt_scale_shift_table"] = (state_meta[f"{bp}.prompt_scale_shift_table"][0], "F32", jnp.float32)
 
     blocks = _stack_meta(blk0)
+    # Mirror _stack_host_blocks_to_device gate fusion into to_qkv_gate / to_q_gate.
+    for attn_key in ("attn1", "attn2"):
+        ap = blocks[attn_key]
+        if "to_gate_logits" in ap:
+            base_key = "to_qkv" if "to_qkv" in ap else ("to_q" if "to_q" in ap else None)
+            if base_key is not None:
+                base_p = ap[base_key]
+                gate_p = ap["to_gate_logits"]
+                if (
+                    ("weight_scale" in base_p) == ("weight_scale" in gate_p)
+                    and ("bias" in base_p) == ("bias" in gate_p)
+                    and base_p["weight"].dtype == gate_p["weight"].dtype
+                ):
+                    g_cols = gate_p["weight"].shape[-1]
+                    g_aligned = g_cols + ((-g_cols) % 128)
+                    b_w = base_p["weight"]
+                    fused_abs: dict[str, Any] = {
+                        "weight": jax.ShapeDtypeStruct((*b_w.shape[:-1], b_w.shape[-1] + g_aligned), b_w.dtype),
+                    }
+                    if "weight_scale" in base_p:
+                        b_sc = base_p["weight_scale"]
+                        fused_abs["weight_scale"] = jax.ShapeDtypeStruct(
+                            (*b_sc.shape[:-1], b_sc.shape[-1] + g_aligned), b_sc.dtype
+                        )
+                    if "bias" in base_p:
+                        b_b = base_p["bias"]
+                        fused_abs["bias"] = jax.ShapeDtypeStruct(
+                            (*b_b.shape[:-1], b_b.shape[-1] + g_aligned), b_b.dtype
+                        )
+                    ap.pop(base_key)
+                    ap.pop("to_gate_logits")
+                    ap[f"{base_key}_gate"] = fused_abs
     params["blocks"] = blocks
 
     # Mirror cache_prompt_kv exactly so XLA compilation cache keys match 1:1.
