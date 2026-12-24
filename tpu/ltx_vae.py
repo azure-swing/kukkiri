@@ -201,13 +201,23 @@ def _space_to_depth_downsample(
     x_in = jnp.mean(x_in.astype(jnp.float32), axis=-1).astype(x.dtype)
 
     # Conv path
-    y = causal_conv3d_ndhwc(
-        x,
-        p["conv_w"],
-        p.get("conv_b"),
-        causal=True,
-        spatial_padding_mode=cfg.spatial_padding_mode,
-    )
+    if "conv_w_i8" in p:
+        y = causal_conv3d_w8a8_ndhwc(
+            x,
+            p["conv_w_i8"],
+            p["conv_w_sc"],
+            p.get("conv_b"),
+            causal=True,
+            spatial_padding_mode=cfg.spatial_padding_mode,
+        )
+    else:
+        y = causal_conv3d_ndhwc(
+            x,
+            p["conv_w"],
+            p.get("conv_b"),
+            causal=True,
+            spatial_padding_mode=cfg.spatial_padding_mode,
+        )
     c_conv = y.shape[-1]
     y = y.reshape(b, d, p1, h, p2, w, p3, c_conv)
     y = jnp.transpose(y, (0, 1, 3, 5, 7, 2, 4, 6)).reshape(b, d, h, w, c_conv * p1 * p2 * p3)
@@ -239,13 +249,23 @@ def _depth_to_space_upsample(
     else:
         x_in = None
 
-    y = causal_conv3d_ndhwc(
-        x,
-        p["conv_w"],
-        p.get("conv_b"),
-        causal=causal,
-        spatial_padding_mode=cfg.spatial_padding_mode,
-    )
+    if "conv_w_i8" in p:
+        y = causal_conv3d_w8a8_ndhwc(
+            x,
+            p["conv_w_i8"],
+            p["conv_w_sc"],
+            p.get("conv_b"),
+            causal=causal,
+            spatial_padding_mode=cfg.spatial_padding_mode,
+        )
+    else:
+        y = causal_conv3d_ndhwc(
+            x,
+            p["conv_w"],
+            p.get("conv_b"),
+            causal=causal,
+            spatial_padding_mode=cfg.spatial_padding_mode,
+        )
     b, d, h, w, ch = y.shape
     c_out = ch // prod
     y = y.reshape(b, d, h, w, c_out, p1, p2, p3)
@@ -383,16 +403,24 @@ def load_ltx_vae_params(
         elif bname == "res_x_y":
             enc_blocks_params.append({"res": _extract_resnet_params(raw, bp, dtype)})
         elif bname in ("compress_space_res", "compress_time_res", "compress_all_res"):
-            entry = {
-                "conv_w": _oidhw_to_dhwio(raw_to_jax(*raw[f"{bp}.conv.conv.weight"], dtype)),
-            }
+            if use_w8a8:
+                wi8, wsc = _quantize_conv3d_weight_i8_host(*raw[f"{bp}.conv.conv.weight"])
+                entry = {"conv_w_i8": wi8, "conv_w_sc": wsc}
+            else:
+                entry = {
+                    "conv_w": _oidhw_to_dhwio(raw_to_jax(*raw[f"{bp}.conv.conv.weight"], dtype)),
+                }
             if f"{bp}.conv.conv.bias" in raw:
                 entry["conv_b"] = raw_to_jax(*raw[f"{bp}.conv.conv.bias"], dtype)
             enc_blocks_params.append(entry)
         elif bname in _STRIDES:
-            entry = {
-                "conv_w": _oidhw_to_dhwio(raw_to_jax(*raw[f"{bp}.conv.weight"], dtype)),
-            }
+            if use_w8a8:
+                wi8, wsc = _quantize_conv3d_weight_i8_host(*raw[f"{bp}.conv.weight"])
+                entry = {"conv_w_i8": wi8, "conv_w_sc": wsc}
+            else:
+                entry = {
+                    "conv_w": _oidhw_to_dhwio(raw_to_jax(*raw[f"{bp}.conv.weight"], dtype)),
+                }
             if f"{bp}.conv.bias" in raw:
                 entry["conv_b"] = raw_to_jax(*raw[f"{bp}.conv.bias"], dtype)
             enc_blocks_params.append(entry)
@@ -426,9 +454,13 @@ def load_ltx_vae_params(
         elif bname == "res_x_y":
             dec_blocks_params.append({"res": _extract_resnet_params(raw, bp, dtype)})
         elif bname in ("compress_time", "compress_space", "compress_all"):
-            entry = {
-                "conv_w": _oidhw_to_dhwio(raw_to_jax(*raw[f"{bp}.conv.conv.weight"], dtype)),
-            }
+            if use_w8a8:
+                wi8, wsc = _quantize_conv3d_weight_i8_host(*raw[f"{bp}.conv.conv.weight"])
+                entry = {"conv_w_i8": wi8, "conv_w_sc": wsc}
+            else:
+                entry = {
+                    "conv_w": _oidhw_to_dhwio(raw_to_jax(*raw[f"{bp}.conv.conv.weight"], dtype)),
+                }
             if f"{bp}.conv.conv.bias" in raw:
                 entry["conv_b"] = raw_to_jax(*raw[f"{bp}.conv.conv.bias"], dtype)
             dec_blocks_params.append(entry)
@@ -455,10 +487,12 @@ def vae_encode_ndhwc(
     video_ndhwc: jax.Array,
     params: dict[str, Any],
     cfg: LtxVaeConfig,
+    *,
+    prepatched: bool = False,
 ) -> jax.Array:
     """Encode RGB video ``(B, F, H, W, 3)`` in ``[-1, 1]`` -> normalized latents ``(B, F', H', W', 128)``."""
     enc = params["encoder"]
-    x = _patchify_ndhwc(video_ndhwc, cfg.patch_size)
+    x = video_ndhwc if prepatched else _patchify_ndhwc(video_ndhwc, cfg.patch_size)
     x = causal_conv3d_ndhwc(
         x,
         enc["conv_in_w"],
@@ -483,8 +517,19 @@ def vae_encode_ndhwc(
             x = _resnet_block_3d(x, blk["res"], cfg, causal=True)
         elif btype.endswith("_res"):
             stride = _STRIDES[btype.removesuffix("_res")]
-            group_size = x.shape[-1] // blk["conv_w"].shape[-1]
+            c_conv = blk["conv_w_i8"].shape[-1] if "conv_w_i8" in blk else blk["conv_w"].shape[-1]
+            group_size = x.shape[-1] // c_conv
             x = _space_to_depth_downsample(x, blk, stride, group_size, cfg)
+        elif "conv_w_i8" in blk:
+            x = causal_conv3d_w8a8_ndhwc(
+                x,
+                blk["conv_w_i8"],
+                blk["conv_w_sc"],
+                blk.get("conv_b"),
+                stride=_STRIDES[btype],
+                causal=True,
+                spatial_padding_mode=cfg.spatial_padding_mode,
+            )
         else:
             x = causal_conv3d_ndhwc(
                 x,
@@ -513,6 +558,8 @@ def vae_decode_ndhwc(
     latents_ndhwc: jax.Array,
     params: dict[str, Any],
     cfg: LtxVaeConfig,
+    *,
+    unpatchify: bool = True,
 ) -> jax.Array:
     """Decode normalized latents ``(B, F', H', W', 128)`` -> RGB video ``(B, F, H, W, 3)`` in ``[-1, 1]``."""
     dec = params["decoder"]
@@ -559,7 +606,7 @@ def vae_decode_ndhwc(
         causal=causal,
         spatial_padding_mode=cfg.spatial_padding_mode,
     )
-    return _unpatchify_ndhwc(x, cfg.patch_size)
+    return _unpatchify_ndhwc(x, cfg.patch_size) if unpatchify else x
 
 
 
@@ -626,19 +673,30 @@ class JaxLtxVae:
         self._decode_bgr_u8_jit = jax.jit(self._decode_bgr_u8_fn)
 
     def _encode_bgr_u8_fn(self, video_bgr_u8: jax.Array, params: dict[str, Any]) -> jax.Array:
-        # Fuse BGR->RGB and [-1, 1] scaling inside XLA so only uint8 crosses Host->TPU (4x less PCIe traffic).
-        x_rgb = (video_bgr_u8[..., ::-1].astype(jnp.float32) * (1.0 / 127.5) - 1.0).astype(self.dtype)
-        return vae_encode_ndhwc(x_rgb, params, self.cfg)
+        # Patchify in uint8 (4x smaller transpose HBM traffic than FP32) before [-1, 1] scaling.
+        x_u8_patched = _patchify_ndhwc(video_bgr_u8[..., ::-1], self.cfg.patch_size)
+        x_rgb = (x_u8_patched.astype(jnp.float32) * (1.0 / 127.5) - 1.0).astype(self.dtype)
+        return vae_encode_ndhwc(x_rgb, params, self.cfg, prepatched=True)
 
     def _decode_bgr_u8_fn(self, latents_ndhwc: jax.Array, params: dict[str, Any]) -> tuple[jax.Array, jax.Array]:
-        # Fuse finite check, [0, 255] uint8 quantization, and RGB->BGR inside XLA (4x less TPU->Host traffic).
-        # Flatten the trailing (W, 3) dims so XLA emits C-contiguous HWC bytes instead of planar (B, F, 3, H, W),
-        # eliminating a ~137 ms single-threaded CPU CHW->HWC transpose in np.ascontiguousarray().
-        vid = vae_decode_ndhwc(latents_ndhwc.astype(self.dtype), params, self.cfg).astype(jnp.float32)
-        is_finite = jnp.all(jnp.isfinite(vid))
-        u8 = _to_bgr_u8(vid)
-        b, f, h, w, c = u8.shape
-        return u8.reshape(b, f, h, w * c), is_finite
+        # Quantize to uint8 + check finiteness BEFORE unpatchifying so the spatial transpose moves
+        # uint8 (76 MB at 97x512x512) instead of FP32 (305 MB), and flatten (W, 3) so XLA emits
+        # C-contiguous HWC bytes without a CPU CHW->HWC transpose.
+        x_patched = vae_decode_ndhwc(
+            latents_ndhwc.astype(self.dtype), params, self.cfg, unpatchify=False
+        ).astype(jnp.float32)
+        is_finite = jnp.all(jnp.isfinite(x_patched))
+        p = self.cfg.patch_size
+        if p == 1:
+            u8 = _to_bgr_u8(x_patched)
+            b, f, h, w, c = u8.shape
+            return u8.reshape(b, f, h, w * c), is_finite
+        u8_p = jnp.clip((x_patched + 1.0) * 127.5 + 0.5, 0.0, 255.0).astype(jnp.uint8)
+        b, f, h, w, ch = u8_p.shape
+        c = ch // (p * p)
+        u8_bgr = u8_p.reshape(b, f, h, w, c, p, p)[..., ::-1, :, :]
+        u8_flat = jnp.transpose(u8_bgr, (0, 1, 2, 6, 3, 5, 4)).reshape(b, f, h * p, w * p * c)
+        return u8_flat, is_finite
 
     def encode(self, video_ndhwc: jax.Array, temporal_tile_frames: int = 0) -> jax.Array:
         """Encode ``(B, F, H, W, 3)`` video in ``[-1, 1]`` into ``(B, F', H', W', 128)`` latents."""
