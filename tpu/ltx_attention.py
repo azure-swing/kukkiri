@@ -13,6 +13,7 @@ with lax.scan, including on machines without a Pallas TPU compiler.
 from __future__ import annotations
 
 import math
+import os
 from typing import Literal
 
 import jax
@@ -284,6 +285,167 @@ def _flash_tile_blocks(tq: int, tk: int, split: int) -> tuple[int, int]:
     return 128, 128
 
 
+_RESKV_MAX_TK = 8192
+_RESKV_MASK_BIAS = -1e9
+_LOG2E = math.log2(math.e)
+
+
+def _use_reskv_attention(tq: int, tk: int, head_dim: int) -> bool:
+    """Use VMEM-resident KV Pallas attention on TPU v6e when full per-head KV fits in VMEM."""
+    return (
+        jax.default_backend() == "tpu"
+        and _use_large_flash_tiles()
+        and head_dim == 128
+        and tq >= 128
+        and tk >= 128
+        and tq % 128 == 0
+        and tk % 128 == 0
+        and tk <= _RESKV_MAX_TK
+        and os.environ.get("KUKKIRI_PALLAS_RESKV") != "0"
+    )
+
+
+def _reskv_tile_sizes(tq: int, tk: int) -> tuple[int, int]:
+    """Select ``(bq, bk)`` for VMEM-resident KV Pallas attention on TPU v6e (128 MB VMEM).
+
+    - Short KV (e.g. text cross-attention ``tk <= 1024``): process all KV in one step
+      (``bk = tk``) and maximize ``bq`` (exact 128-multiple divisor of ``tq`` with
+      ``bq * tk <= 2_097_152``, i.e. <= 8 MB FP32 scores).
+    - Long KV (video self-attention ``1024 < tk <= 8192``): use ``bq = 512`` (exact
+      divisor of all 6 LTX buckets: 1536..6656) and ``bk = min(2048, tk)``; the
+      unrolled inner loop handles trailing 128-multiple remainders (e.g. 6656 = 3*2048 + 512).
+    """
+    if tk <= 1024:
+        max_bq = min(tq, 2_097_152 // max(tk, 128))
+        bq = 128
+        for cand in range((max_bq // 128) * 128, 127, -128):
+            if tq % cand == 0:
+                bq = cand
+                break
+        return bq, tk
+    bq = next((blk for blk in (512, 256, 128) if tq % blk == 0), 128)
+    bk = min(2048, tk)
+    return bq, bk
+
+
+def _reskv_bias(b: int, tk: int, valid, split: int) -> jax.Array:
+    """Build 1D additive KV bias ``(B, 8, tk)`` (0.0 for active keys, ``-1e9`` for masked keys)."""
+    active = _active(jnp.arange(tk, dtype=jnp.int32), valid, split)
+    row = jnp.where(active, jnp.float32(0.0), jnp.float32(_RESKV_MASK_BIAS))
+    return jnp.broadcast_to(row[None, None, :], (b, 8, tk))
+
+
+def pallas_reskv_attention(
+    q: jax.Array,
+    k: jax.Array,
+    v: jax.Array,
+    *,
+    kv_bias: jax.Array | None = None,
+    scale: float | None = None,
+    bq: int | None = None,
+    bk: int | None = None,
+    interpret: bool = False,
+) -> jax.Array:
+    """VMEM-resident KV Pallas attention for TPU v6e on ``(B, H, T, D)`` tensors.
+
+    Keeps an entire head's ``K`` and ``V`` (<= 4.2 MB at ``tk <= 8192``) resident in v6e
+    VMEM across all ``tq // bq`` query tiles via ``dimension_semantics=("parallel",
+    "parallel", "arbitrary")`` (1x HBM read per head instead of ``tq // bq`` reads).
+    Pre-scales ``Q`` by ``scale * log2(e)`` once per query tile, uses native VPU ``exp2``
+    and register-carried unrolled online softmax with a single final divide, and avoids
+    ``SegmentIds`` materialization.
+    """
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    b, h, tq, d = q.shape
+    tk = k.shape[2]
+    if bq is None or bk is None:
+        auto_bq, auto_bk = _reskv_tile_sizes(tq, tk)
+        bq = auto_bq if bq is None else bq
+        bk = auto_bk if bk is None else bk
+    sm_scale = (1.0 / math.sqrt(d)) if scale is None else float(scale)
+    scale_log2e = sm_scale * _LOG2E
+
+    def _body(q_ref, k_ref, v_ref, bias_ref, o_ref):
+        q_tile = (q_ref[...].astype(jnp.float32) * scale_log2e).astype(q_ref.dtype)
+        if bk >= tk:
+            s = lax.dot_general(
+                q_tile, k_ref[...], (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+            )
+            if bias_ref is not None:
+                s = s + bias_ref[:1, :]
+            m = jnp.max(s, axis=1, keepdims=True)
+            p = jnp.exp2(s - m)
+            l = jnp.sum(p, axis=1, keepdims=True)
+            acc = lax.dot_general(
+                p.astype(v_ref.dtype), v_ref[...], (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+            )
+            o_ref[...] = (acc / jnp.maximum(l, 1e-30)).astype(o_ref.dtype)
+            return
+
+        m_prev = None
+        l_prev = None
+        acc = None
+        for start_k in range(0, tk, bk):
+            step = min(bk, tk - start_k)
+            k_tile = k_ref[pl.dslice(start_k, step), :]
+            v_tile = v_ref[pl.dslice(start_k, step), :]
+            s = lax.dot_general(q_tile, k_tile, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32)
+            if bias_ref is not None:
+                s = s + bias_ref[:1, pl.dslice(start_k, step)]
+            if start_k == 0:
+                m_prev = jnp.max(s, axis=1, keepdims=True)
+                p = jnp.exp2(s - m_prev)
+                l_prev = jnp.sum(p, axis=1, keepdims=True)
+                acc = lax.dot_general(
+                    p.astype(v_tile.dtype), v_tile, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+                )
+            else:
+                m_curr = jnp.max(s, axis=1, keepdims=True)
+                m_next = jnp.maximum(m_prev, m_curr)
+                p = jnp.exp2(s - m_next)
+                alpha = jnp.exp2(m_prev - m_next)
+                l_prev = l_prev * alpha + jnp.sum(p, axis=1, keepdims=True)
+                o_curr = lax.dot_general(
+                    p.astype(v_tile.dtype), v_tile, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+                )
+                acc = acc * alpha + o_curr
+                m_prev = m_next
+        o_ref[...] = (acc / jnp.maximum(l_prev, 1e-30)).astype(o_ref.dtype)
+
+    params_type = getattr(pltpu, "CompilerParams", None) or pltpu.TPUCompilerParams
+    base_in_specs = (
+        pl.BlockSpec((None, None, bq, d), lambda bi, hi, qi: (bi, hi, qi, 0)),
+        pl.BlockSpec((None, None, tk, d), lambda bi, hi, qi: (bi, hi, 0, 0)),
+        pl.BlockSpec((None, None, tk, d), lambda bi, hi, qi: (bi, hi, 0, 0)),
+    )
+    out_spec = pl.BlockSpec((None, None, bq, d), lambda bi, hi, qi: (bi, hi, qi, 0))
+    out_sds = jax.ShapeDtypeStruct(q.shape, q.dtype)
+    cparams = params_type(dimension_semantics=("parallel", "parallel", "arbitrary"))
+    if kv_bias is not None:
+        return pl.pallas_call(
+            lambda qr, kr, vr, br, or_: _body(qr, kr, vr, br, or_),
+            out_shape=out_sds,
+            grid=(b, h, tq // bq),
+            in_specs=base_in_specs + (pl.BlockSpec((None, 8, tk), lambda bi, hi, qi: (bi, 0, 0)),),
+            out_specs=out_spec,
+            compiler_params=cparams,
+            interpret=interpret,
+            name="pallas_reskv_attention_masked",
+        )(q, k, v, kv_bias)
+    return pl.pallas_call(
+        lambda qr, kr, vr, or_: _body(qr, kr, vr, None, or_),
+        out_shape=out_sds,
+        grid=(b, h, tq // bq),
+        in_specs=base_in_specs,
+        out_specs=out_spec,
+        compiler_params=cparams,
+        interpret=interpret,
+        name="pallas_reskv_attention",
+    )(q, k, v)
+
+
 def prepare_flash_state(
     batch: int,
     tq: int,
@@ -293,41 +455,74 @@ def prepare_flash_state(
     head_dim: int = 128,
     backend: AttentionBackend = "auto",
 ):
-    """Precompute ``SegmentIds``, active mask, and block sizes once outside a transformer scan."""
+    """Precompute attention metadata (VMEM-resident KV config or ``SegmentIds``) outside a transformer scan."""
     use_flash = backend == "flash" or (backend == "auto" and jax.default_backend() == "tpu" and head_dim == 128)
     if not use_flash or head_dim != 128:
         return None
-    from jax.experimental.pallas.ops.tpu.flash_attention import SegmentIds
 
     split = tk // 2 if valid_tokens is not None else 0
+    scale = 1.0 / math.sqrt(head_dim)
+    valid = jnp.asarray(tk if valid_tokens is None else valid_tokens, dtype=jnp.int32)
+    active_mask = _active(jnp.arange(tq, dtype=jnp.int32), valid, split)[None, None, :, None] if split else None
+
+    if _use_reskv_attention(tq, tk, head_dim):
+        bq, bk = _reskv_tile_sizes(tq, tk)
+        if split:
+            is_full = valid == split
+            kv_bias = _reskv_bias(batch, tk, valid, split)
+        else:
+            is_full = None
+            kv_bias = None
+        return (0, 0, None, None, active_mask, scale, (bq, bk, is_full, kv_bias))
+
+    from jax.experimental.pallas.ops.tpu.flash_attention import SegmentIds
+
     qb, kb = _flash_tile_blocks(tq, tk, split)
     q_extra = -tq % qb
     k_extra = -tk % kb
     tq_pad = tq + q_extra
     tk_pad = tk + k_extra
-    valid = jnp.asarray(tk if valid_tokens is None else valid_tokens, dtype=jnp.int32)
     seg = _flash_segment_ids(batch, tq_pad, tk_pad, tk, valid, split)
     seg_ids = SegmentIds(q=seg[0], kv=seg[1]) if seg is not None else None
     block_sizes = _flash_block_sizes(tq_pad, tk_pad, split)
-    # Build active_mask over the sliced real length `tq` (avoids masking discarded pad rows).
-    active_mask = _active(jnp.arange(tq, dtype=jnp.int32), valid, split)[None, None, :, None] if split else None
-    return (q_extra, k_extra, seg_ids, block_sizes, active_mask, 1.0 / math.sqrt(head_dim))
+    return (q_extra, k_extra, seg_ids, block_sizes, active_mask, scale, None)
 
 
-def flash_attention_prepadded(q: jax.Array, k: jax.Array, v: jax.Array, tq: int, state) -> jax.Array:
-    """Fast path for pre-padded ``(B, H, T_pad, D)`` tensors from Pallas fused QKV prep."""
+def flash_attention_raw(q: jax.Array, k: jax.Array, v: jax.Array, state) -> jax.Array:
+    """Run TPU attention on pre-padded ``(B, H, T_pad, D)`` tensors without post-slicing or output masking."""
+    reskv = state[6] if len(state) > 6 else None
+    if reskv is not None:
+        bq, bk, is_full, kv_bias = reskv
+        scale = state[5]
+        if kv_bias is None:
+            return pallas_reskv_attention(q, k, v, scale=scale, bq=bq, bk=bk)
+        if is_full is None:
+            return pallas_reskv_attention(q, k, v, kv_bias=kv_bias, scale=scale, bq=bq, bk=bk)
+        return lax.cond(
+            is_full,
+            lambda qkv: pallas_reskv_attention(qkv[0], qkv[1], qkv[2], scale=scale, bq=bq, bk=bk),
+            lambda qkv: pallas_reskv_attention(qkv[0], qkv[1], qkv[2], kv_bias=kv_bias, scale=scale, bq=bq, bk=bk),
+            (q, k, v),
+        )
     from jax.experimental.pallas.ops.tpu.flash_attention import flash_attention
 
-    q_extra, _, seg_ids, block_sizes, active_mask, _scale = state
-    out = flash_attention(
+    _, _, seg_ids, block_sizes, _, scale = state[:6]
+    return flash_attention(
         q,
         k,
         v,
         segment_ids=seg_ids,
         causal=False,
-        sm_scale=_scale,
+        sm_scale=scale,
         block_sizes=block_sizes,
     ).astype(q.dtype)
+
+
+def flash_attention_prepadded(q: jax.Array, k: jax.Array, v: jax.Array, tq: int, state) -> jax.Array:
+    """Fast path for pre-padded ``(B, H, T_pad, D)`` tensors from Pallas fused QKV prep."""
+    q_extra = state[0]
+    active_mask = state[4]
+    out = flash_attention_raw(q, k, v, state)
     if q_extra:
         out = out[:, :, :tq]
     if active_mask is not None:
@@ -337,7 +532,7 @@ def flash_attention_prepadded(q: jax.Array, k: jax.Array, v: jax.Array, tq: int,
 
 def flash_attention_bhtd(q: jax.Array, k: jax.Array, v: jax.Array, tq: int, state) -> jax.Array:
     """Fast path for ``(B, H, T, D)`` tensors reusing hoisted ``prepare_flash_state`` metadata."""
-    q_extra, k_extra, _, _, _, _ = state
+    q_extra, k_extra = state[0], state[1]
     if q_extra:
         q = jnp.pad(q, ((0, 0), (0, 0), (0, q_extra), (0, 0)))
     if k_extra:
@@ -404,9 +599,6 @@ def pallas_qkv_norm_rope_pad(
     kn_hd = k_norm_w.reshape(1, heads, d).astype(qkv.dtype)
 
     def _run_qkv(qkv_ref, qnw_ref, knw_ref, cs_ref, qo_ref, ko_ref, vo_ref, go_ref=None):
-        ti = pl.program_id(1)
-
-        @pl.when(ti < n_real)
         def do_real():
             raw = qkv_ref[...]
             q = raw[:, :inner_dim].reshape(bt, heads, d)
@@ -440,6 +632,13 @@ def pallas_qkv_norm_rope_pad(
                 g_raw = raw[:, 3 * inner_dim :]
                 go_ref[...] = (2.0 * jax.nn.sigmoid(g_raw.astype(jnp.float32))).astype(qkv_ref.dtype)
 
+        if n_pad == n_real:
+            do_real()
+            return
+
+        ti = pl.program_id(1)
+        pl.when(ti < n_real)(do_real)
+
         @pl.when(ti >= n_real)
         def do_pad():
             z = jnp.zeros((heads, bt, d), dtype=qkv_ref.dtype)
@@ -450,11 +649,17 @@ def pallas_qkv_norm_rope_pad(
                 go_ref[...] = jnp.zeros((bt, gate_pad), dtype=qkv_ref.dtype)
 
     out_sds = jax.ShapeDtypeStruct((b, heads, t_pad, d), qkv.dtype)
+    qkv_idx = (lambda bi, ti: (bi, ti, 0)) if n_pad == n_real else (lambda bi, ti: (bi, jnp.minimum(ti, n_real - 1), 0))
+    cs_idx = (
+        (lambda bi, ti: (bi, ti % n_cs, 0, 0))
+        if n_pad == n_real
+        else (lambda bi, ti: (bi, jnp.minimum(ti, n_real - 1) % n_cs, 0, 0))
+    )
     in_specs = (
-        pl.BlockSpec((None, bt, total_cols), lambda bi, ti: (bi, jnp.minimum(ti, n_real - 1), 0)),
+        pl.BlockSpec((None, bt, total_cols), qkv_idx),
         pl.BlockSpec((1, heads, d), lambda bi, ti: (0, 0, 0)),
         pl.BlockSpec((1, heads, d), lambda bi, ti: (0, 0, 0)),
-        pl.BlockSpec((None, bt, heads, d), lambda bi, ti: (bi, jnp.minimum(ti, n_real - 1) % n_cs, 0, 0)),
+        pl.BlockSpec((None, bt, heads, d), cs_idx),
     )
     base_out_specs = (
         pl.BlockSpec((None, heads, bt, d), lambda bi, ti: (bi, 0, ti, 0)),
@@ -725,21 +930,21 @@ def pallas_adaln_rmsnorm_quant_btd(
 
     def _select_row(sst_v, slot: int, is_lead_t: jax.Array, is_ref_t: jax.Array) -> jax.Array:
         base = slot * 3
-        s0 = sst_v[base : base + 1]
-        s1 = sst_v[base + 1 : base + 2]
-        s2 = sst_v[base + 2 : base + 3]
-        return jnp.where(is_ref_t, s2, jnp.where(is_lead_t, s0, s1))
+        s0 = sst_v[base : base + 1].astype(jnp.float32)
+        s1 = sst_v[base + 1 : base + 2].astype(jnp.float32)
+        s2 = sst_v[base + 2 : base + 3].astype(jnp.float32)
+        return s2 * is_ref_t + (s0 * is_lead_t + s1 * (1.0 - is_lead_t)) * (1.0 - is_ref_t)
 
     def _body(x_v, delta_v, sst_v, ti):
         row_idx = ti * bt + jnp.arange(bt, dtype=jnp.int32)
-        is_lead_t = (row_idx < n_lead)[:, None]
-        is_ref_t = (row_idx >= n_tgt)[:, None]
+        is_lead_t = lax.broadcast_in_dim((row_idx < n_lead).astype(jnp.float32), (bt, d), (0,))
+        is_ref_t = lax.broadcast_in_dim((row_idx >= n_tgt).astype(jnp.float32), (bt, d), (0,))
         slot = 0
         if has_delta:
             if has_gate:
                 gate_prev = _select_row(sst_v, slot, is_lead_t, is_ref_t)
                 slot += 1
-                x_new_f32 = x_v.astype(jnp.float32) + delta_v.astype(jnp.float32) * gate_prev.astype(jnp.float32)
+                x_new_f32 = x_v.astype(jnp.float32) + delta_v.astype(jnp.float32) * gate_prev
             else:
                 x_new_f32 = x_v.astype(jnp.float32) + delta_v.astype(jnp.float32)
             x_new = x_new_f32.astype(x_v.dtype)
@@ -749,8 +954,8 @@ def pallas_adaln_rmsnorm_quant_btd(
         xf = x_new.astype(jnp.float32)
         xn_f32 = xf * lax.rsqrt(jnp.mean(xf * xf, axis=-1, keepdims=True) + eps)
         if has_adaln:
-            shift = _select_row(sst_v, slot, is_lead_t, is_ref_t).astype(jnp.float32)
-            scale = _select_row(sst_v, slot + 1, is_lead_t, is_ref_t).astype(jnp.float32)
+            shift = _select_row(sst_v, slot, is_lead_t, is_ref_t)
+            scale = _select_row(sst_v, slot + 1, is_lead_t, is_ref_t)
             y = xn_f32 * (1.0 + scale) + shift
         else:
             y = xn_f32
@@ -823,6 +1028,14 @@ def ltx_attention(q, k, v, *, valid_tokens=None, backend: AttentionBackend = "au
     if use_flash:
         if dim != 128:
             raise ValueError("LTX TPU flash_attention requires head_dim=128")
+        if _use_reskv_attention(tq, tk, dim):
+            state = prepare_flash_state(
+                q.shape[0], tq, tk, valid_tokens=valid_tokens, head_dim=dim, backend="flash"
+            )
+            y = flash_attention_prepadded(
+                jnp.swapaxes(q, 1, 2), jnp.swapaxes(k, 1, 2), jnp.swapaxes(v, 1, 2), tq, state
+            )
+            return jnp.swapaxes(y, 1, 2)
         q_block, k_block = _flash_tile_blocks(tq, tk, split)
         y = _flash_attention(_pad_heads(q, q_block), _pad_heads(k, k_block), _pad_heads(v, k_block), valid, split, scale, tk)
         return jnp.swapaxes(y[:, :, :tq], 1, 2)

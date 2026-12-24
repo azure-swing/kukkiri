@@ -505,3 +505,79 @@ def test_pallas_qkv_gate_and_half_rope_match_reference():
     )
     np.testing.assert_array_equal(np.asarray(q_pre), np.asarray(q_raw))
     np.testing.assert_array_equal(np.asarray(sc_pre), np.asarray(sc_raw))
+
+    # Zero-pad fast path (t_pad == t, used for all 6 LTX buckets under ResKV)
+    qh0, kh0, vh0, g0 = pallas_qkv_norm_rope_pad(
+        qkv_gate, q_nw, k_nw, cs_half, t, heads=h, norm_eps=1e-6, fp32_rope=True, has_gate=True, bt=128, interpret=True
+    )
+    np.testing.assert_array_equal(np.asarray(qh0), np.asarray(qh[:, :, :t]))
+    np.testing.assert_array_equal(np.asarray(kh0), np.asarray(kh[:, :, :t]))
+    np.testing.assert_array_equal(np.asarray(vh0), np.asarray(vh[:, :, :t]))
+    np.testing.assert_array_equal(np.asarray(g0), np.asarray(gates_128))
+
+
+@pytest.mark.parametrize(
+    "tq,tk,bq,bk,valid",
+    [
+        (256, 256, 256, 256, None),  # Single-step unmasked (cross-attention style)
+        (384, 384, 128, 256, None),  # Multi-step unmasked with non-dividing tail (256 + 128)
+        (512, 512, 128, 256, 147),   # Partial valid_tokens via 1D additive kv_bias
+        (512, 512, 128, 256, 256),   # Full valid_tokens (all active)
+    ],
+)
+def test_pallas_reskv_attention_matches_dense(tq, tk, bq, bk, valid):
+    """Verify VMEM-resident KV Pallas attention matches dense FP32 attention in interpret mode."""
+    from tpu.ltx_attention import _active, _reskv_bias, pallas_reskv_attention
+
+    rng = np.random.default_rng(109)
+    b, h, d = 1, 2, 128
+    q = jnp.asarray(rng.standard_normal((b, h, tq, d)).astype(np.float32), jnp.bfloat16)
+    k = jnp.asarray(rng.standard_normal((b, h, tk, d)).astype(np.float32), jnp.bfloat16)
+    v = jnp.asarray(rng.standard_normal((b, h, tk, d)).astype(np.float32), jnp.bfloat16)
+
+    split = tk // 2 if valid is not None else 0
+    rows = np.arange(tq) if valid is None else np.flatnonzero(np.arange(tq) % split < valid)
+    cols = np.arange(tk) if valid is None else rows
+    if valid is not None:
+        pad = np.arange(tk) % split >= valid
+        k = k.at[:, :, pad].set(500)
+        v = v.at[:, :, pad].set(500)
+        kv_bias = _reskv_bias(b, tk, jnp.int32(valid), split)
+    else:
+        kv_bias = None
+
+    q32 = q[:, :, rows].astype(jnp.float32)
+    k32 = k[:, :, cols].astype(jnp.float32)
+    v32 = v[:, :, cols].astype(jnp.float32)
+    scores = jnp.einsum("bhtd,bhsd->bhts", q32, k32) / np.sqrt(float(d))
+    ref = jnp.einsum("bhts,bhsd->bhtd", jax.nn.softmax(scores, axis=-1), v32)
+
+    out = pallas_reskv_attention(q, k, v, kv_bias=kv_bias, bq=bq, bk=bk, interpret=True)
+    assert out.shape == q.shape and out.dtype == q.dtype
+    assert bool(jnp.all(jnp.isfinite(out)))
+    np.testing.assert_allclose(out[:, :, rows].astype(jnp.float32), ref, atol=0.008, rtol=0.01)
+
+    if valid is not None:
+        # valid_tokens == 0 must stay finite (no NaNs) and zero cleanly under active_mask
+        zero_bias = _reskv_bias(b, tk, jnp.int32(0), split)
+        out_zero = pallas_reskv_attention(q, k, v, kv_bias=zero_bias, bq=bq, bk=bk, interpret=True)
+        assert bool(jnp.all(jnp.isfinite(out_zero)))
+        mask = _active(jnp.arange(tq, dtype=jnp.int32), jnp.int32(0), split)[None, None, :, None]
+        np.testing.assert_array_equal(jnp.where(mask, out_zero, jnp.zeros((), out_zero.dtype)), 0)
+
+
+def test_reskv_tile_sizes_all_ltx_buckets():
+    """Verify ResKV tile sizes divide all 6 LTX buckets with 128-aligned steps and bounded VMEM."""
+    from tpu.ltx_attention import _reskv_tile_sizes
+
+    buckets_tokens = [1536, 2560, 3584, 4608, 5632, 6656]
+    for t in buckets_tokens:
+        bq_s, bk_s = _reskv_tile_sizes(t, t)
+        assert bq_s % 128 == 0 and t % bq_s == 0
+        assert bk_s % 128 == 0 and (t % bk_s) % 128 == 0
+        assert bq_s * min(bk_s, t) <= 2_097_152
+
+        bq_c, bk_c = _reskv_tile_sizes(t, 1024)
+        assert bq_c % 128 == 0 and t % bq_c == 0
+        assert bk_c == 1024
+        assert bq_c * bk_c <= 2_097_152
