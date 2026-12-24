@@ -661,3 +661,68 @@ def test_consume_stream_async_ltx_overlap_and_lead_order():
     assert seen_leads == [False, True]
     # Clip 1's encode MUST be enqueued BEFORE clip 0's finish_restore_async blocks!
     assert events == ["enc:0", "den:0", "enc:1", "fin:0", "den:1", "fin:1"]
+
+
+def test_vae_compress_w8a8_downsample_upsample_parity():
+    """Verify W8A8 space-to-depth downsample and depth-to-space upsample match BF16/FP32."""
+    from tpu.ltx_vae import (
+        _depth_to_space_upsample,
+        _quantize_conv3d_weight_i8,
+        _space_to_depth_downsample,
+    )
+
+    rng = np.random.default_rng(121)
+    cfg = LtxVaeConfig(spatial_padding_mode="zeros")
+
+    # Downsample compress_space_res: (1, 5, 8, 8, 16) -> conv 16->8 -> s2d (1, 5, 4, 4, 32)
+    x_down = jnp.asarray(rng.standard_normal((1, 5, 8, 8, 16)).astype(np.float32))
+    w_down = jnp.asarray((rng.standard_normal((3, 3, 3, 16, 8)) * 0.05).astype(np.float32))
+    b_down = jnp.asarray((rng.standard_normal((8,)) * 0.01).astype(np.float32))
+    wd_i8, wd_sc = _quantize_conv3d_weight_i8(w_down)
+
+    ref_d = _space_to_depth_downsample(x_down, {"conv_w": w_down, "conv_b": b_down}, (1, 2, 2), 2, cfg)
+    got_d = _space_to_depth_downsample(
+        x_down, {"conv_w_i8": wd_i8, "conv_w_sc": wd_sc, "conv_b": b_down}, (1, 2, 2), 2, cfg
+    )
+    assert got_d.shape == ref_d.shape
+    assert float(np.abs(np.asarray(got_d) - np.asarray(ref_d)).mean()) < 0.01
+
+    # Upsample compress_space: (1, 5, 4, 4, 16) -> conv 16->32 -> d2s (1, 5, 8, 8, 8)
+    x_up = jnp.asarray(rng.standard_normal((1, 5, 4, 4, 16)).astype(np.float32))
+    w_up = jnp.asarray((rng.standard_normal((3, 3, 3, 16, 32)) * 0.05).astype(np.float32))
+    b_up = jnp.asarray((rng.standard_normal((32,)) * 0.01).astype(np.float32))
+    wu_i8, wu_sc = _quantize_conv3d_weight_i8(w_up)
+
+    ref_u = _depth_to_space_upsample(x_up, {"conv_w": w_up, "conv_b": b_up}, (1, 2, 2), False, 2, cfg, causal=False)
+    got_u = _depth_to_space_upsample(
+        x_up, {"conv_w_i8": wu_i8, "conv_w_sc": wu_sc, "conv_b": b_up}, (1, 2, 2), False, 2, cfg, causal=False
+    )
+    assert got_u.shape == ref_u.shape
+    assert float(np.abs(np.asarray(got_u) - np.asarray(ref_u)).mean()) < 0.01
+
+
+def test_vae_u8_patchify_unpatchify_bit_exact():
+    """Verify uint8-first patchify and uint8-before-unpatchify match FP32 path bit-for-bit."""
+    from tpu.ltx_vae import _to_bgr_u8
+
+    rng = np.random.default_rng(122)
+    u8 = jnp.asarray(rng.integers(0, 256, (1, 5, 16, 16, 3), dtype=np.uint8))
+
+    # Encoder path: uint8 patchify -> float scale vs float scale -> patchify
+    ref_enc = _patchify_ndhwc((u8[..., ::-1].astype(jnp.float32) * (1.0 / 127.5) - 1.0).astype(jnp.bfloat16), 4)
+    got_enc = (_patchify_ndhwc(u8[..., ::-1], 4).astype(jnp.float32) * (1.0 / 127.5) - 1.0).astype(jnp.bfloat16)
+    np.testing.assert_array_equal(np.asarray(got_enc), np.asarray(ref_enc))
+
+    # Decoder path: quantize to uint8 before unpatchify vs unpatchify then _to_bgr_u8
+    x_patched = jnp.asarray((rng.standard_normal((1, 5, 4, 4, 48)) * 0.8).astype(np.float32), jnp.bfloat16)
+    vid_ref = _unpatchify_ndhwc(x_patched, 4).astype(jnp.float32)
+    u8_ref = _to_bgr_u8(vid_ref).reshape(1, 5, 16, 16 * 3)
+
+    xf = x_patched.astype(jnp.float32)
+    u8_p = jnp.clip((xf + 1.0) * 127.5 + 0.5, 0.0, 255.0).astype(jnp.uint8)
+    b, f, h, w, ch = u8_p.shape
+    c = ch // 16
+    u8_got = jnp.transpose(u8_p.reshape(b, f, h, w, c, 4, 4)[..., ::-1, :, :], (0, 1, 2, 6, 3, 5, 4)).reshape(
+        b, f, h * 4, w * 4 * c
+    )
+    np.testing.assert_array_equal(np.asarray(u8_got), np.asarray(u8_ref))
