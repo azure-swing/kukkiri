@@ -30,6 +30,7 @@ from tpu.ltx_attention import (
     AttentionBackend,
     flash_attention_bhtd,
     flash_attention_prepadded,
+    flash_attention_raw,
     ltx_attention,
     pallas_adaln_rmsnorm_quant_btd,
     pallas_gate_quant_bhtd_to_btd,
@@ -525,12 +526,8 @@ def _attention_block(
                 fp32_rope=True,
             )
         if use_pallas_gate_quant:
-            from jax.experimental.pallas.ops.tpu.flash_attention import flash_attention
-
-            _, _, seg_ids, block_sizes, active_mask, scale = flash_state
-            out_raw_bhtd = flash_attention(
-                qh, kh, vh, segment_ids=seg_ids, causal=False, sm_scale=scale, block_sizes=block_sizes
-            ).astype(x.dtype)
+            active_mask = flash_state[4]
+            out_raw_bhtd = flash_attention_raw(qh, kh, vh, flash_state)
             out_raw_mask = active_mask[:, 0, :, 0] if active_mask is not None else None
             out_bhtd = None
         else:
@@ -545,12 +542,7 @@ def _attention_block(
             qh = pallas_q_norm_bhtd(q_proj, p["q_norm"], heads=heads, norm_eps=norm_eps)
         kh, vh = p["cached_kv"]
         if use_pallas_gate_quant:
-            from jax.experimental.pallas.ops.tpu.flash_attention import flash_attention
-
-            _, _, seg_ids, block_sizes, _, scale = flash_state
-            out_raw_bhtd = flash_attention(
-                qh, kh, vh, segment_ids=seg_ids, causal=False, sm_scale=scale, block_sizes=block_sizes
-            ).astype(x.dtype)
+            out_raw_bhtd = flash_attention_raw(qh, kh, vh, flash_state)
             out_bhtd = None
         else:
             out_bhtd = flash_attention_prepadded(qh, kh, vh, t, flash_state)
