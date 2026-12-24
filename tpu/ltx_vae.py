@@ -151,10 +151,11 @@ def _resnet_block_3d(
             causal=causal,
             spatial_padding_mode=cfg.spatial_padding_mode,
         )
-    # Prevent XLA TPU from fusing pixel_norm's FP32 upcast and x*x into conv1's
-    # output epilogue, which otherwise duplicates conv1's output as two FP32
-    # tensors + two layout copies per ResBlock (-50.1 ms/clip on v6e, 50.0 dB PSNR).
-    h = jax.lax.optimization_barrier(h)
+    # Under 5D NDHWC conv3d (small-F or fallback), prevent XLA from fusing
+    # pixel_norm's FP32 upcast into conv1's epilogue; under 4D NHWC concat-T
+    # (f >= 16 on TPU), omitting the barrier lets XLA pipeline conv1 -> norm.
+    if x.shape[1] < 16 or jax.default_backend() != "tpu" or os.environ.get("KUKKIRI_VAE_CONV2D_T") == "0":
+        h = jax.lax.optimization_barrier(h)
     h = _norm_ndhwc(h, p.get("norm2"), cfg)
     h = silu(h)
     if "conv2_w_i8" in p:

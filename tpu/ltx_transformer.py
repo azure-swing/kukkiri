@@ -775,7 +775,7 @@ def _feed_forward(
         h_raw = _qlinear(block, bp["ff_in"], quant_mode, prequant=block_prequant)
         t_blk = h_raw.shape[-2]
         if use_pallas_ffn and t_blk % 64 == 0 and math.prod(h_raw.shape[:-1]) > 16:
-            q_h, sc_h = pallas_gelu_quant_btd(h_raw, bt=64)
+            q_h, sc_h = pallas_gelu_quant_btd(h_raw)
             return quantized_linear_prequant(
                 q_h,
                 sc_h,
