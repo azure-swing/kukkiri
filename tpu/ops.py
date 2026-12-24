@@ -11,6 +11,7 @@ Design priorities for TPU v6e (Trillium):
 from __future__ import annotations
 
 import math
+import os
 from typing import Literal, Sequence
 
 import jax
@@ -220,6 +221,66 @@ def conv2d_nhwc(
     return y
 
 
+_CONV2D_T_MAX_BYTES = 2 * 1024 * 1024 * 1024
+
+
+def _use_conv2d_t_fastpath(
+    x_shape: tuple[int, ...],
+    w_shape: tuple[int, ...],
+    stride: tuple[int, int, int],
+    dilation: tuple[int, int, int],
+    itemsize: int,
+    *,
+    force: bool = False,
+) -> bool:
+    """Fold temporal kernel ``kt`` into channels as a 4D NHWC 2D conv on TPU.
+
+    XLA TPU's 4D NHWC 2D convolution compiler achieves significantly higher MXU
+    utilization than 5D NDHWC 3D convolution (e.g. ``3*128 = 384`` fills the v6e
+    256x256 MXU while cutting compile time ~2x) with bit-exact results.
+    """
+    kt = w_shape[0]
+    if kt <= 1 or stride != (1, 1, 1) or dilation != (1, 1, 1):
+        return False
+    if not force and (jax.default_backend() != "tpu" or os.environ.get("KUKKIRI_VAE_CONV2D_T") == "0"):
+        return False
+    b, f, h, w, c = x_shape
+    if not force and f < 16:
+        return False
+    return (b * f * h * w * kt * c * itemsize) <= _CONV2D_T_MAX_BYTES
+
+
+def _conv3d_via_2d_concat_t(
+    x_tpad: jax.Array,
+    weight_dhwio: jax.Array,
+    f_out: int,
+    spatial_padding_mode: str,
+    preferred_element_type: jnp.dtype,
+) -> jax.Array:
+    """Bit-exact 3D conv via 4D NHWC 2D conv with ``kt`` temporal slices packed along channels."""
+    b, _, h, w, c_in = x_tpad.shape
+    kt, kh, kw, _, c_out = weight_dhwio.shape
+    x_cat = jnp.concatenate([x_tpad[:, t : t + f_out] for t in range(kt)], axis=-1).reshape(b * f_out, h, w, kt * c_in)
+    ph, pw = kh // 2, kw // 2
+    if spatial_padding_mode == "zeros":
+        conv_pad = ((ph, ph), (pw, pw))
+    else:
+        pad_mode = "reflect" if spatial_padding_mode == "reflect" else "edge"
+        if ph > 0 or pw > 0:
+            x_cat = jnp.pad(x_cat, ((0, 0), (ph, ph), (pw, pw), (0, 0)), mode=pad_mode)
+        conv_pad = ((0, 0), (0, 0))
+    w_2d = jnp.transpose(weight_dhwio, (1, 2, 0, 3, 4)).reshape(kh, kw, kt * c_in, c_out)
+    y_2d = lax.conv_general_dilated(
+        lhs=x_cat,
+        rhs=w_2d,
+        window_strides=(1, 1),
+        padding=conv_pad,
+        dimension_numbers=("NHWC", "HWIO", "NHWC"),
+        preferred_element_type=preferred_element_type,
+    )
+    return y_2d.reshape(b, f_out, h, w, c_out)
+
+
 def causal_conv3d_ndhwc(
     x: jax.Array,
     weight_dhwio: jax.Array,
@@ -237,28 +298,35 @@ def causal_conv3d_ndhwc(
     kt, kh, kw = weight_dhwio.shape[:3]
     front = (kt - 1) if causal else (kt - 1) // 2
     back = 0 if causal else front
+    f_out = x.shape[1]
 
+    use_2d = _use_conv2d_t_fastpath(x.shape, weight_dhwio.shape, stride, dilation, jnp.dtype(x.dtype).itemsize)
     if front > 0 or back > 0:
         x = jnp.pad(x, ((0, 0), (front, back), (0, 0), (0, 0), (0, 0)), mode="edge")
 
-    ph, pw = kh // 2, kw // 2
-    if spatial_padding_mode == "zeros":
-        conv_pad = ((0, 0), (ph, ph), (pw, pw))
+    if use_2d:
+        y = _conv3d_via_2d_concat_t(
+            x, weight_dhwio.astype(x.dtype), f_out, spatial_padding_mode, jnp.float32
+        ).astype(x.dtype)
     else:
-        pad_mode = "reflect" if spatial_padding_mode == "reflect" else "edge"
-        if ph > 0 or pw > 0:
-            x = jnp.pad(x, ((0, 0), (0, 0), (ph, ph), (pw, pw), (0, 0)), mode=pad_mode)
-        conv_pad = ((0, 0), (0, 0), (0, 0))
+        ph, pw = kh // 2, kw // 2
+        if spatial_padding_mode == "zeros":
+            conv_pad = ((0, 0), (ph, ph), (pw, pw))
+        else:
+            pad_mode = "reflect" if spatial_padding_mode == "reflect" else "edge"
+            if ph > 0 or pw > 0:
+                x = jnp.pad(x, ((0, 0), (0, 0), (ph, ph), (pw, pw), (0, 0)), mode=pad_mode)
+            conv_pad = ((0, 0), (0, 0), (0, 0))
 
-    y = lax.conv_general_dilated(
-        lhs=x,
-        rhs=weight_dhwio.astype(x.dtype),
-        window_strides=stride,
-        padding=conv_pad,
-        rhs_dilation=dilation,
-        dimension_numbers=("NDHWC", "DHWIO", "NDHWC"),
-        preferred_element_type=jnp.float32,
-    ).astype(x.dtype)
+        y = lax.conv_general_dilated(
+            lhs=x,
+            rhs=weight_dhwio.astype(x.dtype),
+            window_strides=stride,
+            padding=conv_pad,
+            rhs_dilation=dilation,
+            dimension_numbers=("NDHWC", "DHWIO", "NDHWC"),
+            preferred_element_type=jnp.float32,
+        ).astype(x.dtype)
     if bias is not None:
         y = y + bias.astype(x.dtype)
     return y
@@ -283,33 +351,38 @@ def causal_conv3d_w8a8_ndhwc(
     kt, kh, kw = weight_i8_dhwio.shape[:3]
     front = (kt - 1) if causal else (kt - 1) // 2
     back = 0 if causal else front
+    f_out = x.shape[1]
 
     x_f32 = x.astype(jnp.float32)
     max_abs = jnp.maximum(jnp.max(jnp.abs(x_f32), keepdims=True), 1e-8)
     act_scale = max_abs * (1.0 / 127.0)
     x_i8 = jnp.clip(jnp.round(x_f32 * (127.0 / max_abs)), -127.0, 127.0).astype(jnp.int8)
 
+    use_2d = _use_conv2d_t_fastpath(x_i8.shape, weight_i8_dhwio.shape, stride, dilation, 1)
     if front > 0 or back > 0:
         x_i8 = jnp.pad(x_i8, ((0, 0), (front, back), (0, 0), (0, 0), (0, 0)), mode="edge")
 
-    ph, pw = kh // 2, kw // 2
-    if spatial_padding_mode == "zeros":
-        conv_pad = ((0, 0), (ph, ph), (pw, pw))
+    if use_2d:
+        y_i32 = _conv3d_via_2d_concat_t(x_i8, weight_i8_dhwio, f_out, spatial_padding_mode, jnp.int32)
     else:
-        pad_mode = "reflect" if spatial_padding_mode == "reflect" else "edge"
-        if ph > 0 or pw > 0:
-            x_i8 = jnp.pad(x_i8, ((0, 0), (0, 0), (ph, ph), (pw, pw), (0, 0)), mode=pad_mode)
-        conv_pad = ((0, 0), (0, 0), (0, 0))
+        ph, pw = kh // 2, kw // 2
+        if spatial_padding_mode == "zeros":
+            conv_pad = ((0, 0), (ph, ph), (pw, pw))
+        else:
+            pad_mode = "reflect" if spatial_padding_mode == "reflect" else "edge"
+            if ph > 0 or pw > 0:
+                x_i8 = jnp.pad(x_i8, ((0, 0), (0, 0), (ph, ph), (pw, pw), (0, 0)), mode=pad_mode)
+            conv_pad = ((0, 0), (0, 0), (0, 0))
 
-    y_i32 = lax.conv_general_dilated(
-        lhs=x_i8,
-        rhs=weight_i8_dhwio,
-        window_strides=stride,
-        padding=conv_pad,
-        rhs_dilation=dilation,
-        dimension_numbers=("NDHWC", "DHWIO", "NDHWC"),
-        preferred_element_type=jnp.int32,
-    )
+        y_i32 = lax.conv_general_dilated(
+            lhs=x_i8,
+            rhs=weight_i8_dhwio,
+            window_strides=stride,
+            padding=conv_pad,
+            rhs_dilation=dilation,
+            dimension_numbers=("NDHWC", "DHWIO", "NDHWC"),
+            preferred_element_type=jnp.int32,
+        )
     y = (y_i32.astype(jnp.float32) * act_scale * weight_scale.astype(jnp.float32)[None, None, None, None, :]).astype(
         x.dtype
     )

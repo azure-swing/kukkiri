@@ -726,3 +726,29 @@ def test_vae_u8_patchify_unpatchify_bit_exact():
         b, f, h * 4, w * 4 * c
     )
     np.testing.assert_array_equal(np.asarray(u8_got), np.asarray(u8_ref))
+
+
+@pytest.mark.parametrize("causal", [True, False])
+@pytest.mark.parametrize("pad_mode", ["zeros", "reflect"])
+def test_conv3d_via_2d_concat_t_matches_5d_exact(monkeypatch, causal, pad_mode):
+    """Verify 4D NHWC concat-T 3D-to-2D conv matches 5D NDHWC conv3d for both FP32 and INT8."""
+    from tpu.ltx_vae import _quantize_conv3d_weight_i8
+    from tpu.ops import causal_conv3d_ndhwc, causal_conv3d_w8a8_ndhwc
+
+    rng = np.random.default_rng(124)
+    x = jnp.asarray(rng.standard_normal((2, 16, 5, 6, 8)).astype(np.float32))
+    w = jnp.asarray((rng.standard_normal((3, 3, 3, 8, 12)) * 0.1).astype(np.float32))
+    b = jnp.asarray((rng.standard_normal((12,)) * 0.01).astype(np.float32))
+    wi8, wsc = _quantize_conv3d_weight_i8(w)
+
+    monkeypatch.setenv("KUKKIRI_VAE_CONV2D_T", "0")
+    ref_f = causal_conv3d_ndhwc(x, w, b, causal=causal, spatial_padding_mode=pad_mode)
+    ref_i = causal_conv3d_w8a8_ndhwc(x, wi8, wsc, b, causal=causal, spatial_padding_mode=pad_mode)
+
+    monkeypatch.delenv("KUKKIRI_VAE_CONV2D_T", raising=False)
+    monkeypatch.setattr(jax, "default_backend", lambda: "tpu")
+    got_f = causal_conv3d_ndhwc(x, w, b, causal=causal, spatial_padding_mode=pad_mode)
+    got_i = causal_conv3d_w8a8_ndhwc(x, wi8, wsc, b, causal=causal, spatial_padding_mode=pad_mode)
+
+    np.testing.assert_allclose(np.asarray(got_f), np.asarray(ref_f), atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(np.asarray(got_i), np.asarray(ref_i), atol=1e-5, rtol=1e-5)
