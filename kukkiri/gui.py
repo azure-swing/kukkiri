@@ -8,13 +8,15 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import QLocale, QProcess, QProcessEnvironment, QSettings, Qt, QTimer, QUrl
+from PySide6.QtCore import QEvent, QLocale, QProcess, QProcessEnvironment, QSettings, Qt, QTimer, QUrl
 from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices, QIcon, QPainter, QPalette, QPen, QPixmap
-from kukkiri.cli import LTX_MIN_SIZE_PCT, LTX_MIN_VRAM_GB, VIDEO_EXTS, _seconds, collect_videos
+from kukkiri import custom
+from kukkiri.cli import APP_DEFAULT_MODEL, LTX_MIN_SIZE_PCT, VIDEO_EXTS, _seconds, collect_videos, default_model
 from kukkiri.constants import DISCORD_INVITES, HF_REPO, PUBLIC_REPO
 from kukkiri.i18n import LANGUAGES, set_language, system_language, tr
 from kukkiri.mux import partial_path
 from kukkiri.split import BUSY_EXIT, job_dir
+from kukkiri.theme import THEMES
 from kukkiri.weights import MODELS as ALL_MODELS
 from kukkiri.weights import default_dir, download_size, is_ltx, missing, pending_bytes, version_of
 
@@ -40,6 +42,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QStyle,
     QTableWidget,
     QTableWidgetItem,
@@ -80,7 +83,7 @@ def _power_icon(color: QColor, moon: bool = False, size: int = 16) -> QIcon:
 
 def power_command(action: str, platform: str = sys.platform) -> list[str] | None:
     if platform == "win32":
-        return ["shutdown", "/s", "/t", "0"] if action == "shutdown" else None
+        return ["shutdown", "/s", "/f", "/t", "0"] if action == "shutdown" else None
     if platform == "darwin":
         return ["pmset", "sleepnow"]
     return ["systemctl", "poweroff" if action == "shutdown" else "suspend"]
@@ -98,7 +101,13 @@ def _power(action: str) -> None:
         if not suspend(0, 0, 0):
             raise ctypes.WinError()
         return
-    subprocess.Popen(cmd)
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=60, creationflags=flags)
+    except subprocess.TimeoutExpired:
+        return
+    if r.returncode != 0:
+        raise OSError(f"{' '.join(cmd)} exited with {r.returncode}: {(r.stderr or r.stdout).strip()[-300:]}")
 
 
 PROFILE_KEYS = ("model", "sensitivity", "vr", "ltx_strength", "ltx_min_size", "codec", "quality", "max_1080p",
@@ -132,10 +141,6 @@ def split_progress(line: str) -> list[str]:
 COLS = ["File", "", "Section", "Status", "Progress", "Speed", "Time left"]
 _TRIM, _SECTION, _STATUS, _PROGRESS, _SPEED, _ETA = range(1, 7)
 
-THEMES = {
-    "light": dict(bg="#f6eedd", card="#fbf6ea", text="#221d1a", muted="#6b6056", rule="#e2d5bc", accent="#d8394f", code="#ede2ca", bar="#f08a96"),
-    "dark": dict(bg="#17130f", card="#1d1813", text="#f1e9e2", muted="#a59a91", rule="#2e2721", accent="#f4606f", code="#231d18", bar="#b8394a"),
-}
 _QSS = """
 QWidget {{ background: {bg}; color: {text}; font-family: "Segoe UI", "Helvetica Neue", Arial, sans-serif; font-size: 10.5pt; }}
 QLineEdit, QPlainTextEdit, QTableWidget {{ background: {card}; border: 1px solid {rule}; border-radius: 6px;
@@ -167,11 +172,11 @@ QToolButton#whenDone {{ background: {card}; border: 1px solid {rule}; border-rad
 QToolButton#whenDone:hover {{ border-color: {muted}; }}
 QToolButton#whenDone[armed="true"] {{ border-color: {accent}; color: {accent}; font-weight: 600; }}
 QToolButton#whenDone::menu-indicator {{ image: none; width: 0; }}
-QToolButton#watch {{ background: {card}; border: 1px solid {rule}; border-radius: 8px; padding: 6px 16px; padding-right: 30px; font-weight: 600; }}
-QToolButton#watch:hover {{ border-color: {muted}; }}
-QToolButton#watch:pressed {{ background: {code}; }}
-QToolButton#watch:disabled {{ color: {muted}; }}
-QToolButton#watch::menu-button {{ border: none; border-left: 1px solid {rule}; width: 18px; }}
+QToolButton#watch, QToolButton#remove {{ background: {card}; border: 1px solid {rule}; border-radius: 8px; padding: 6px 16px; padding-right: 30px; font-weight: 600; }}
+QToolButton#watch:hover, QToolButton#remove:hover {{ border-color: {muted}; }}
+QToolButton#watch:pressed, QToolButton#remove:pressed {{ background: {code}; }}
+QToolButton#watch:disabled, QToolButton#remove:disabled {{ color: {muted}; }}
+QToolButton#watch::menu-button, QToolButton#remove::menu-button {{ border: none; border-left: 1px solid {rule}; width: 18px; }}
 QCheckBox {{ spacing: 6px; }}
 QCheckBox::indicator {{ width: 14px; height: 14px; border: 1px solid {muted}; border-radius: 3px; background: {card}; }}
 QCheckBox::indicator:checked {{ background: {accent}; border-color: {accent}; }}
@@ -207,6 +212,9 @@ class Job:
     status: str = "Waiting"
     status_args: dict | None = None
     output: Path | None = None
+
+
+QUEUE_KEPT = 200
 
 
 def _clock(seconds: float) -> str:
@@ -412,7 +420,29 @@ def _output_name(job: Job, model: str) -> str:
     return f"{job.src.stem}.kukkiri-{model}.{tag}.mp4"
 
 
-APP_DEFAULT_MODEL = "kiyo-ltx-v1.1"
+CUSTOM = "custom:"
+ADD_CUSTOM = "+custom"
+
+
+def ask_custom_check(folder: Path, model: str, weights: Path) -> dict:
+    import subprocess
+
+    cmd = [os.environ.get("KUKKIRI_WORKER_PYTHON", sys.executable), "-m", "kukkiri", "_custom", str(folder), "--model", model,
+           "--weights", str(weights)]
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=600, creationflags=flags)
+        code, out, err = r.returncode, r.stdout, r.stderr
+    except (OSError, subprocess.TimeoutExpired) as e:
+        code, out, err = -1, "", str(e)
+    for line in reversed(out.splitlines()):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict):
+            return row
+    return {"error": "The check could not run (exit {code}):", "args": {"code": code}, "tail": (err or out).strip()[-600:]}
 
 
 ALL_GPUS = -1
@@ -435,7 +465,7 @@ def _nvidia_gpus() -> list[tuple[int, str, float]]:
 
 def _default_model(vr: bool, gpus: list[tuple[int, str, float]], gpu: int) -> str:
     gb = next((g for i, _, g in gpus if i == gpu), 0.0)
-    return APP_DEFAULT_MODEL if not vr and APP_DEFAULT_MODEL in MODELS and gb >= LTX_MIN_VRAM_GB else MODELS[0]
+    return default_model(vr, gb, MODELS)
 
 
 STAGED_LTX_GB = 15
@@ -552,7 +582,7 @@ def _remove_partial(output: Path | None) -> None:
 def _installer_size() -> str:
     from kukkiri import update
 
-    return "2 GB" if update.amd_build() else "3.2 GB"
+    return "3 GB" if update.amd_build() else "3.2 GB"
 
 
 LTX_MIN_SIZE_HELP = ("Areas smaller than this share of the picture height are restored by kiyo, larger ones by "
@@ -560,6 +590,31 @@ LTX_MIN_SIZE_HELP = ("Areas smaller than this share of the picture height are re
                      "gets slower. 9% suits most videos.")
 LTX_STRENGTH_HELP = ("1.0 suits most videos. If restored areas show shapes or details that do not belong "
                      "there, set it to 0.7. Any value other than 1.0 downloads a 1.3 GB file once.")
+
+
+class SettingsArea(QScrollArea):
+
+    def __init__(self, form: QFormLayout, parent: QWidget) -> None:
+        super().__init__(parent)
+        fields = QWidget()
+        form.setContentsMargins(0, 0, 6, 0)
+        fields.setLayout(form)
+        self.setFrameShape(QScrollArea.Shape.NoFrame)
+        self.setWidgetResizable(True)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setWidget(fields)
+        self.setMinimumHeight(120)
+        for field in fields.findChildren(QComboBox) + fields.findChildren(QDoubleSpinBox):
+            field.installEventFilter(self)
+
+    def sizeHint(self):
+        return self.widget().sizeHint()
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.Wheel and isinstance(obj, (QComboBox, QDoubleSpinBox)):
+            self.wheelEvent(event)
+            return True
+        return super().eventFilter(obj, event)
 
 
 class MainWindow(QMainWindow):
@@ -573,7 +628,10 @@ class MainWindow(QMainWindow):
             QApplication.instance().setProperty("kukkiri_theme", True)
         self.resize(1040, 640)
         self.setAcceptDrops(True)
-        self.settings = QSettings("kukkiri", "kukkiri")
+        from kukkiri import portable
+
+        ini = portable.settings_file()
+        self.settings = QSettings(str(ini), QSettings.Format.IniFormat) if ini else QSettings("kukkiri", "kukkiri")
         set_language(self.settings.value("language", "") or system_language(QLocale.system().name()))
         self.jobs: list[Job] = []
         self.proc: QProcess | None = None
@@ -606,6 +664,14 @@ class MainWindow(QMainWindow):
         self.model = QComboBox()
         for m in MODELS:
             self.model.addItem(m, m)
+        for folder in self._custom_folders():
+            self._add_custom_item(folder)
+        self.model.addItem(tr("+ Custom…"), ADD_CUSTOM)
+        self._t(lambda text: self.model.setItemText(self.model.count() - 1, text), "+ Custom…")
+        self.model_remove = QToolButton()
+        self.model_remove.setText("✕")
+        self._t(self.model_remove.setToolTip, "Remove this custom model from the list (its folder stays as it is)")
+        self.model_remove.clicked.connect(self._remove_custom)
         saved = self.settings.value("model", "")
         self.gpus = _nvidia_gpus()
         self.gpu = QComboBox()
@@ -616,8 +682,11 @@ class MainWindow(QMainWindow):
             self._t(lambda text: self.gpu.setItemText(self.gpu.count() - 1, text), "All GPUs (each video split across them)")
         self.gpu.setCurrentIndex(max(0, self.gpu.findData(int(self.settings.value("gpu", 0) or 0))))
         self.gpu.currentIndexChanged.connect(self._gpu_changed)
-        start = saved if saved in MODELS else _default_model(bool(self.settings.value("vr", "")), self.gpus, max(0, self._gpu()))
+        known = saved != ADD_CUSTOM and self.model.findData(saved) >= 0
+        start = saved if known else _default_model(bool(self.settings.value("vr", "")), self.gpus, max(0, self._gpu()))
         self.model.setCurrentIndex(max(0, self.model.findData(start)))
+        self._model_index = self.model.currentIndex()
+        self.model_remove.setVisible(self._custom() is not None)
         self._migrate_weights_setting()
         self.weights = QLineEdit(str(self._weights_root()))
         self.weights_hint = QLabel()
@@ -697,7 +766,7 @@ class MainWindow(QMainWindow):
                                                  [v for v in (8, 12, 16, 24, 32, 48) if v < card_gb - 0.5], "GB"),
                                                 (self.ram_limit, "ram_limit", "All (default)",
                                                  [v for v in (16, 24, 32, 48, 64) if v < pc_gb - 0.5], "GB"),
-                                                (self.gpu_time, "gpu_time", "100% (default)", [75, 50, 25], "%")):
+                                                (self.gpu_time, "gpu_time", "100% (default)", [90, 75, 50, 25], "%")):
             box.addItem(tr(default), "")
             self._t(lambda text, b=box: b.setItemText(0, text), default)
             for v in values:
@@ -752,8 +821,11 @@ class MainWindow(QMainWindow):
             self._t(b.setText, text)
             b.clicked.connect(slot)
             profile_row.addWidget(b)
+        model_row = QHBoxLayout()
+        model_row.addWidget(self.model, 1)
+        model_row.addWidget(self.model_remove)
         form = QFormLayout()
-        for key, field in (("Settings profile", profile_row), ("Model", self.model), ("Weights folder", self._weights_row()),
+        for key, field in (("Settings profile", profile_row), ("Model", model_row), ("Weights folder", self._weights_row()),
                            ("Output folder", self._with_browse(self.outdir, "outdir")),
                            ("Detection sensitivity", self.sensitivity), *([] if MAC else [("VR video", self.vr)]),
                            *([] if MAC else [("kiyo-ltx strength", self.ltx_strength), ("kiyo-ltx minimum area size", self.ltx_min_size)]),
@@ -778,7 +850,6 @@ class MainWindow(QMainWindow):
                 row.addStretch()
                 label = named
             form.addRow(label, field)
-            form.setRowVisible(form.rowCount() - 1, False)
 
         self.table = QTableWidget(0, len(COLS))
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
@@ -792,8 +863,15 @@ class MainWindow(QMainWindow):
         self.add_btn.clicked.connect(self._pick_files)
         self.folder_btn = QPushButton()
         self.folder_btn.clicked.connect(self._pick_folder)
-        self.remove_btn = QPushButton()
+        self.remove_btn = QToolButton()
+        self.remove_btn.setObjectName("remove")
+        self.remove_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
         self.remove_btn.clicked.connect(self._remove_selected)
+        remove_menu = QMenu(self.remove_btn)
+        remove_finished = remove_menu.addAction("")
+        self._t(remove_finished.setText, "Remove finished videos")
+        remove_finished.triggered.connect(self._remove_finished)
+        self.remove_btn.setMenu(remove_menu)
         self.up_btn, self.down_btn = QToolButton(), QToolButton()
         self.up_btn.setText("▲")
         self.down_btn.setText("▼")
@@ -802,7 +880,9 @@ class MainWindow(QMainWindow):
         self.advanced_btn = QPushButton()
         self.advanced_btn.setFlat(True)
         self.advanced_btn.setCheckable(True)
-        self.advanced_btn.toggled.connect(lambda on: [form.setRowVisible(row, on) for row in range(form.rowCount())])
+        settings_area = SettingsArea(form, self)
+        settings_area.hide()
+        self.advanced_btn.toggled.connect(settings_area.setVisible)
         self.advanced_btn.setChecked(bool(self.outdir.text()))
         self.previews = QCheckBox()
         self.previews.setChecked(self.settings.value("previews", "false") == "true")
@@ -858,6 +938,7 @@ class MainWindow(QMainWindow):
         self._watch_index = None
         self._watched: set = set()
         self._leftovers: list[Path] = []
+        self._part_kept = False
         self._watch_timer = QTimer(self)
         self._watch_timer.timeout.connect(self._update_watch)
         self._watch_timer.start(1000)
@@ -896,7 +977,7 @@ class MainWindow(QMainWindow):
 
         root = QVBoxLayout()
         root.addLayout(top)
-        root.addLayout(form)
+        root.addWidget(settings_area)
         root.addWidget(self.table, 1)
         root.addLayout(buttons)
         root.addLayout(log_row)
@@ -1062,6 +1143,24 @@ class MainWindow(QMainWindow):
         notes.setOpenExternalLinks(True)
         notes.setMarkdown(update.changes(rel.notes))
         lay.addWidget(notes)
+        if (url := update.releases_url()) is not None:
+            from PySide6.QtNetwork import QNetworkReply, QNetworkRequest
+
+            req = QNetworkRequest(QUrl(url))
+            req.setRawHeader(b"Accept", b"application/vnd.github+json")
+            req.setTransferTimeout(5000)
+            more = self._net.get(req)
+
+            def all_notes():
+                more.deleteLater()
+                try:
+                    if more.error() == QNetworkReply.NetworkError.NoError and (
+                            text := update.notes_since(json.loads(bytes(more.readAll()).decode()), self._installed, rel.version)):
+                        notes.setMarkdown(text)
+                except (ValueError, RuntimeError):
+                    pass
+
+            more.finished.connect(all_notes)
         if how == "manual":
             lay.addWidget(QLabel(tr("To update: {command}", command="pip install -U kukkiri  /  docker pull "
                                                                    "ghcr.io/treehog2/kukkiri:latest")))
@@ -1201,7 +1300,9 @@ class MainWindow(QMainWindow):
             if how == "code":
                 ok = QProcess.startDetached(str(app / "pythonw.exe"), [str(app / "kukkiri-gui.pyw")], str(app))
             else:
-                ok = QProcess.startDetached(str(dest), [], str(dest.parent))
+                from kukkiri import portable
+
+                ok = QProcess.startDetached(str(dest), [f"/DIR={app}"] if portable.settings_file() else [], str(dest.parent))
             update.note(("staged; restarting through the launcher" if how == "code" else "checksum OK; starting the installer")
                         + ("" if (ok[0] if isinstance(ok, tuple) else ok) else ": Windows did not start it"))
             if not (ok[0] if isinstance(ok, tuple) else ok):
@@ -1263,6 +1364,8 @@ class MainWindow(QMainWindow):
         for i, m in enumerate(MODELS):
             if is_ltx(version_of(m)):
                 self.model.setItemText(i, f"{m} ({tr('best quality, needs an 8 GB GPU')})")
+        for i in range(len(MODELS), self.model.count() - 1):
+            self.model.setItemText(i, self._custom_text(self.model.itemData(i)[len(CUSTOM):]))
         for row, job in enumerate(self.jobs):
             self.table.item(row, _SECTION).setText(_section_text(job))
             self.table.item(row, _STATUS).setText(tr(job.status, **(job.status_args or {})))
@@ -1299,7 +1402,7 @@ class MainWindow(QMainWindow):
         path, _ = QFileDialog.getSaveFileName(self, tr("Save log"), default, "Text (*.txt)")
         if not path:
             return
-        head = [f"kukkiri {__version__}, model {self.model.currentData()}, {platform.platform()}, "
+        head = [f"kukkiri {__version__}, model {self._model()}, {platform.platform()}, "
                 f"Python {platform.python_version()}", ""]
         pending = [f"         x {self._full_rep}"] if getattr(self, "_full_rep", 1) > 1 else []
         Path(path).write_text(self._scrub("\n".join(head + self._full_log + pending)) + "\n", encoding="utf-8")
@@ -1318,7 +1421,7 @@ class MainWindow(QMainWindow):
 
     def _system_check(self) -> None:
         CheckDialog(self, ["-m", "kukkiri", "check", "--weights", str(self._weights_dir()),
-                           "--model", self.model.currentData(),
+                           "--model", self._model(),
                            *(["--gpu", "0"] if self._gpu() == ALL_GPUS else self._gpu_args())]).exec()
 
     def _gpu(self) -> int:
@@ -1336,9 +1439,95 @@ class MainWindow(QMainWindow):
 
 
     def _version(self) -> str:
-        return version_of(self.model.currentData())
+        return version_of(self._model())
+
+    def _custom(self) -> str | None:
+        data = self.model.currentData() or ""
+        return data[len(CUSTOM):] if data.startswith(CUSTOM) else None
+
+    def _model(self) -> str:
+        folder = self._custom()
+        if folder is None:
+            return self.model.currentData()
+        try:
+            lora = custom.find(folder).lora is not None
+        except custom.Unfit:
+            lora = False
+        if lora:
+            return custom.lora_model()
+        return _default_model(bool(self.settings.value("vr", "")), self.gpus, max(0, self._gpu()))
+
+    def _custom_folders(self) -> list[str]:
+        try:
+            data = json.loads(self.settings.value("custom_models", "") or "[]")
+        except (TypeError, ValueError):
+            return []
+        return [f for f in data if isinstance(f, str)] if isinstance(data, list) else []
+
+    def _custom_text(self, folder: str) -> str:
+        return f"{Path(folder).name} ({tr('custom')})"
+
+    def _add_custom_item(self, folder: str) -> None:
+        at = self.model.findData(ADD_CUSTOM)
+        self.model.insertItem(at if at >= 0 else self.model.count(), self._custom_text(folder), CUSTOM + folder)
+
+    def _add_custom(self) -> None:
+        self.model.blockSignals(True)
+        self.model.setCurrentIndex(self._model_index)
+        self.model.blockSignals(False)
+        d = QFileDialog.getExistingDirectory(self, tr("Choose folder"), str(Path.home()))
+        why = self._custom_problem(Path(d)) if d else ""
+        if d and not why:
+            folder = str(Path(d).resolve())
+            if self.model.findData(CUSTOM + folder) < 0:
+                self.settings.setValue("custom_models", json.dumps([*self._custom_folders(), folder], ensure_ascii=False))
+                self.model.blockSignals(True)
+                self._add_custom_item(folder)
+                self.model.blockSignals(False)
+            self._model_index = self.model.findData(CUSTOM + folder)
+        elif why:
+            import html
+
+            QMessageBox.warning(self, "kukkiri", f"<p>{html.escape(why)}</p>")
+        self.model.blockSignals(True)
+        self.model.setCurrentIndex(self._model_index)
+        self.model.blockSignals(False)
+        self._model_changed()
+
+    def _custom_problem(self, folder: Path) -> str:
+        try:
+            found = custom.find(folder)
+        except custom.Unfit as e:
+            return tr(e.key, **e.fields)
+        model = custom.lora_model() if found.lora else _default_model(bool(self.settings.value("vr", "")), self.gpus, max(0, self._gpu()))
+        if model not in MODELS:
+            return tr("A LoRA needs kiyo-ltx, which does not run on this computer")
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            row = ask_custom_check(found.folder, model, self._weights_dir(version_of(model)))
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not row.get("error"):
+            return ""
+        return tr(row["error"], **row.get("args", {})) + (f"\n{row['tail']}" if row.get("tail") else "")
+
+    def _remove_custom(self) -> None:
+        folder = self._custom()
+        if folder is None:
+            return
+        self.settings.setValue("custom_models", json.dumps([f for f in self._custom_folders() if f != folder], ensure_ascii=False))
+        self.model.blockSignals(True)
+        self.model.removeItem(self.model.currentIndex())
+        self.model.setCurrentIndex(max(0, self.model.findData(_default_model(bool(self.settings.value("vr", "")), self.gpus, max(0, self._gpu())))))
+        self.model.blockSignals(False)
+        self._model_changed()
 
     def _model_changed(self) -> None:
+        if self.model.currentData() == ADD_CUSTOM:
+            self._add_custom()
+            return
+        self._model_index = self.model.currentIndex()
+        self.model_remove.setVisible(self._custom() is not None)
         self.settings.setValue("model", self.model.currentData())
         self.ltx_strength.setEnabled(is_ltx(self._version()))
         self.ltx_min_size.setEnabled(is_ltx(self._version()))
@@ -1370,12 +1559,13 @@ class MainWindow(QMainWindow):
             self._choose_weights(Path(old), old=True)
             self.settings.remove("weights")
 
-    def _weights_dir(self) -> Path:
+    def _weights_dir(self, version: str | None = None) -> Path:
+        version = version or self._version()
         single = self.settings.value("weights_single", "")
         if single:
             return Path(single)
         root = self.settings.value("weights_root", "")
-        return Path(root) / self._version() if root else default_dir(self._version())
+        return Path(root) / version if root else default_dir(version)
 
     def _weights_edited(self) -> None:
         text = self.weights.text().strip()
@@ -1400,7 +1590,7 @@ class MainWindow(QMainWindow):
 
     def _show_weights(self) -> None:
         self.weights.setText(str(self._weights_root()))
-        self.weights_hint.setText(f"{self.model.currentData()}: {self._weights_dir()}")
+        self.weights_hint.setText(f"{self._model()}: {self._weights_dir()}")
 
     def _weights_row(self) -> QVBoxLayout:
         col = QVBoxLayout()
@@ -1440,15 +1630,19 @@ class MainWindow(QMainWindow):
 
         timer.timeout.connect(tick)
         timer.start(1000)
+        def tell(line: str) -> None:
+            self.log.appendPlainText(line)
+            self._log_full(line)
+
+        tell(f"(when done: {action}, {WHEN_DONE_WAIT_S} s to cancel)")
         if box.exec() != QMessageBox.StandardButton.Ok:
-            self.log.appendPlainText(tr("Queue finished: stayed on (cancelled)."))
+            tell(tr("Queue finished: stayed on (cancelled)."))
             return
-        self.log.appendPlainText(tr("Queue finished: going to sleep.") if action == "sleep"
-                                 else tr("Queue finished: shutting down."))
+        tell(tr("Queue finished: going to sleep.") if action == "sleep" else tr("Queue finished: shutting down."))
         try:
             _power(action)
         except (OSError, AttributeError) as e:
-            self.log.appendPlainText(tr("Could not do it: {error}", error=e))
+            tell(tr("Could not do it: {error}", error=e))
 
 
     def _profile_widgets(self) -> dict:
@@ -1550,11 +1744,11 @@ class MainWindow(QMainWindow):
         return row
 
 
-    def add_files(self, paths: list[str]) -> None:
-        for path in collect_videos(paths):
+    def add_files(self, paths: list[str], check: bool = True) -> None:
+        for path in collect_videos(paths) if check else [Path(p) for p in paths]:
             if path.suffix.lower() not in VIDEO_EXTS:
                 continue
-            job = Job(path, "", "")
+            job = Job(path.absolute(), "", "")
             self.jobs.append(job)
             r = self.table.rowCount()
             self.table.insertRow(r)
@@ -1566,11 +1760,65 @@ class MainWindow(QMainWindow):
             bar.setTextVisible(False)
             bar.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self.table.setCellWidget(r, _PROGRESS, bar)
+        self._save_queue()
+
+    def _save_queue(self) -> None:
+        if getattr(self, "_loading", False):
+            return
+        drop = {id(j) for j in [j for j in self.jobs if j.status == "Done"][: max(0, len(self.jobs) - QUEUE_KEPT)]}
+        rows = []
+        for row, j in enumerate(self.jobs):
+            if id(j) in drop or j.status.startswith("Skipped"):
+                continue
+            status = j.status if j.status in ("Waiting", "Done", "Stopped") or j.status.startswith("Failed") else "Stopped"
+            rows.append({"src": str(j.src), "start": j.start, "duration": j.duration, "status": status,
+                         "args": j.status_args, "output": str(j.output) if j.output else "",
+                         "eta": self.table.item(row, _ETA).text() if status == "Done" else ""})
+        self.settings.setValue("queue", json.dumps(rows))
+
+    def load_queue(self) -> None:
+        try:
+            rows = json.loads(self.settings.value("queue", "") or "[]")
+        except ValueError:
+            return
+        self._loading = True
+        try:
+            self._put_back(rows)
+        finally:
+            self._loading = False
+        left = next((r for r, j in enumerate(self.jobs) if j.status != "Done"), None)
+        QTimer.singleShot(0, lambda: self.table.scrollToBottom() if left is None else self.table.scrollToItem(
+            self.table.item(left, 0), QAbstractItemView.ScrollHint.PositionAtTop))
+
+    def _put_back(self, rows: list[dict]) -> None:
+        for item in rows:
+            src, out, status = Path(item.get("src", "")), item.get("output", ""), item.get("status", "Waiting")
+            if not (src.is_file() or (status == "Done" and out and Path(out).is_file())):
+                continue
+            n = len(self.jobs)
+            self.add_files([str(src)], check=False)
+            if len(self.jobs) == n:
+                continue
+            self.jobs[n].output = Path(out) if out else None
+            if item.get("start") or item.get("duration"):
+                self.set_section(n, item.get("start", ""), item.get("duration", ""))
+            if status != "Waiting":
+                self._set(n, status, 100 if status == "Done" else None, item.get("eta") or None, **(item.get("args") or {}))
+
+    def _remove_finished(self) -> None:
+        for r in reversed(range(len(self.jobs))):
+            if self.jobs[r].status == "Done" and r != self.current:
+                self.table.removeRow(r)
+                del self.jobs[r]
+                if self.current is not None and r < self.current:
+                    self.current -= 1
+        self._save_queue()
 
     def set_section(self, row: int, start: str, duration: str) -> None:
         job = self.jobs[row]
         job.start, job.duration = start.strip(), duration.strip()
         self.table.item(row, _SECTION).setText(_section_text(job))
+        self._save_queue()
 
     def _edit_section(self, job: Job) -> None:
         if job.status != "Waiting":
@@ -1643,6 +1891,7 @@ class MainWindow(QMainWindow):
         self._trim_button(b, self.jobs[b])
         if self.current in (a, b):
             self.current = b if self.current == a else a
+        self._save_queue()
 
     def _remove_selected(self) -> None:
         import shutil
@@ -1668,14 +1917,23 @@ class MainWindow(QMainWindow):
             del self.jobs[r]
             if self.current is not None and r < self.current:
                 self.current -= 1
+        self._save_queue()
 
     def _set(self, row: int, status: str | None = None, pct: float | None = None, eta: str | None = None,
              speed: str | None = None, **status_args) -> None:
+        changed = False
         if status is not None:
             job = self.jobs[row]
+            changed = (status, status_args or None) != (job.status, job.status_args)
             job.status, job.status_args = status, status_args or None
             self.table.item(row, _STATUS).setText(tr(status, **status_args))
             self.table.cellWidget(row, _TRIM).setEnabled(status == "Waiting")
+            dark = QApplication.styleHints().colorScheme() == Qt.ColorScheme.Dark
+            done = QColor(THEMES["dark" if dark else "light"]["muted"]) if status == "Done" else None
+            for c in range(len(COLS)):
+                item = self.table.item(row, c)
+                if item is not None:
+                    item.setForeground(done) if done else item.setData(Qt.ItemDataRole.ForegroundRole, None)
         if pct is not None:
             bar = self.table.cellWidget(row, _PROGRESS)
             bar.setValue(int(pct * 10))
@@ -1685,13 +1943,15 @@ class MainWindow(QMainWindow):
             self.table.item(row, _ETA).setText(eta)
         if speed is not None:
             self.table.item(row, _SPEED).setText(speed)
+        if changed:
+            self._save_queue()
 
 
     def _start_queue(self) -> None:
         weights = self._weights_dir()
         if missing(weights, self._version()) and pending_bytes(self._version(), weights):
             msg = tr("kukkiri needs the {model} model weights (about {size}). Download them now into\n{weights}?",
-                     model=self.model.currentData(), weights=weights, size=download_size(self._version(), weights))
+                     model=self._model(), weights=weights, size=download_size(self._version(), weights))
             if QMessageBox.question(self, "kukkiri", msg) != QMessageBox.StandardButton.Yes:
                 return
         for i, j in enumerate(self.jobs):
@@ -1717,14 +1977,14 @@ class MainWindow(QMainWindow):
         self._ran = True
         job = self.jobs[self.current]
         outdir = Path(self.outdir.text()) if self.outdir.text() else job.src.parent
-        model = self.model.currentData()
+        model = self._model()
         job.output = outdir / _output_name(job, model)
         n = 2
         while job.output.exists():
             job.output = outdir / _output_name(job, model).replace(".mp4", f" ({n}).mp4")
             n += 1
         args = ["-m", "kukkiri", "restore", str(job.src), "-o", str(job.output), "--weights", str(self._weights_dir()),
-                "--model", model]
+                "--model", self._custom() or model]
         if self.previews.isChecked():
             args.append("--previews")
         if self.sensitivity.currentData() != "normal":
@@ -1761,6 +2021,7 @@ class MainWindow(QMainWindow):
         self._partial = ""
         self._skip_reason = ""
         self._done = False
+        self._part_kept = False
         self.proc = QProcess(self)
         env = QProcessEnvironment.systemEnvironment()
         env.insert("PYTHONWARNINGS", "ignore")
@@ -1807,6 +2068,8 @@ class MainWindow(QMainWindow):
                 self._set(self.current, label, pct, tr("{n} min", n=f"{float(eta):.1f}") if eta else "",
                           f"{fps} fps" if fps else "")
                 continue
+            if f"the restored video is kept as {partial_path(self.jobs[self.current].output)}" in line:
+                self._part_kept = True
             if line.startswith("done:"):
                 self._done = True
             elif line.startswith("skipped:"):
@@ -1842,7 +2105,7 @@ class MainWindow(QMainWindow):
             self._set(row, "Skipped: {reason}", 0, "", "", reason=tr(reason))
         else:
             self._set(row, "Failed (exit {code}), see log", None, "", "", code=code)
-            if code != BUSY_EXIT:
+            if code != BUSY_EXIT and not self._part_kept:
                 _remove_partial(job.output)
         self.proc = None
         self._next()
@@ -1925,9 +2188,8 @@ class MainWindow(QMainWindow):
         limit = self.gpu_memory.currentData()
         if gbs and limit:
             gbs = [min(gb, float(limit)) for gb in gbs]
-        if is_ltx(version_of(self.model.currentData())) and gbs and min(gbs) < STAGED_LTX_BIG_GB:
-            tip += "\n" + tr("With kiyo-ltx on a GPU with less than 15 GB of memory (20 GB for videos above 1080p) the "
-                             "video is restored in passes and written in the last one: Watch turns on near the end.")
+        if is_ltx(self._version()) and gbs and min(gbs) < STAGED_LTX_BIG_GB:
+            tip += "\n" + tr("With kiyo-ltx on this GPU the video is written in steps, so Watch can take a while to turn on.")
         if self.watch_btn.toolTip() != tip:
             self.watch_btn.setToolTip(tip)
 
@@ -1940,7 +2202,7 @@ class MainWindow(QMainWindow):
             return
         part = partial_path(job.output)
         playlist = playlist_path(part)
-        files = [part, playlist, playlist.with_name(playlist.name + ".tmp")]
+        files = [playlist, playlist.with_name(playlist.name + ".tmp")] + ([] if self._part_kept else [part])
         if done and id(job) in self._watched and index is not None and index.part == part and part.exists():
             self._leftovers += files
             try:
@@ -1989,11 +2251,15 @@ class MainWindow(QMainWindow):
                 e.ignore()
                 return
             self._cancel()
+        self._save_queue()
         self._clean_leftovers()
         e.accept()
 
 
 def main() -> None:
+    from kukkiri import portable
+
+    portable.setup()
     if sys.platform == "win32":
         import ctypes
 
@@ -2004,6 +2270,7 @@ def main() -> None:
     app.setApplicationName("kukkiri")
     app.setWindowIcon(QIcon(str(Path(__file__).with_name("icon.png"))))
     win = MainWindow()
+    win.load_queue()
     win.add_files(sys.argv[1:])
     win.show()
     sys.exit(app.exec())

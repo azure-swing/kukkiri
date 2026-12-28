@@ -1,5 +1,122 @@
 # Changelog
 
+## 0.19.8
+
+### Improvements
+
+- kiyo-ltx on Apple Silicon keeps its 8-bit weights: it now needs a Mac with 36 GB of memory instead of 64, at the same speed (thanks to @Shuichi346 for the idea, [#76](https://github.com/treehog2/kukkiri/issues/76))
+- GPU time can also be set to 90% in the app (Advanced): on some AMD GPUs it keeps long kiyo-ltx restores from resetting the graphics driver ([#103](https://github.com/treehog2/kukkiri/issues/103))
+
+### Fixes
+
+- A video whose tags are not in UTF-8 (a title in Shift-JIS, for example) no longer fails at the end of the restore with "mux failed" (thanks to @green3031 for the analysis, [#100](https://github.com/treehog2/kukkiri/issues/100))
+
+## 0.19.7
+
+### New
+
+- kiyo-ltx on Apple Silicon Macs with 64 GB of memory or more, experimental and slow (about 1 frame a second), command line only. [How to set it up](https://github.com/treehog2/kukkiri#mac-apple-silicon-experimental)
+
+### Fixes
+
+- Patch files are labelled alpha again: their format may still change while they settle
+- Patch files of videos below 720p keep more of the restored detail (about 1.8x the size, still small). `KUKKIRI_PATCH_QUALITY` sets the quality by hand ([details](https://github.com/treehog2/kukkiri/blob/main/docs/patches.md))
+- Videos rebuilt from a patch file no longer have a thin dark outline around the restored areas. New patches are made without it, and applying an older patch removes it (kukkiri-apply 0.19.7 or `kukkiri apply`)
+- Shut down when done now works while the PC is locked, the usual case overnight (thanks to @278678351-ctrl for finding the cause, [#85](https://github.com/treehog2/kukkiri/issues/85))
+- A test build of a version (for testers) is offered that version once it is released, instead of no updates at all
+- Videos whose audio repeats a frame no longer stop the restore with "mux failed" (thanks to @royemilan for the analysis, [#92](https://github.com/treehog2/kukkiri/issues/92))
+- Applying a patch keeps the original video's colour information, so videos in less common colour formats play with the right colours
+
+## 0.19.6
+
+Also new if you are updating from 0.19.4 or older ([0.19.5](https://github.com/treehog2/kukkiri/releases/tag/v0.19.5)): custom models, kukkiri-apply for patch files, kiyo-ltx on 6 GB cards, a faster kiyo-ltx start, and temporary files on another drive.
+
+### Improvements
+
+- The update offer shows what is new in every version since yours, not only the latest
+
+### Fixes
+
+- Patch files made on NVIDIA GPUs now match the restored video's colours exactly in the restored areas (they were about 1% off)
+
+## 0.19.5
+
+### New
+
+- Custom models: in the app, **+ Custom…** at the end of the model list adds a folder with a detector and / or a kiyo-ltx LoRA of your own, to share and use like any model. On the command line, `--model <folder>`. [What the folder holds](https://github.com/treehog2/kukkiri/blob/main/docs/weights.md#custom-models)
+- kiyo-ltx on RTX 50 GPUs can run with 4-bit weights: a little faster, with less GPU memory, and slightly less exact. Off by default. It needs the comfy-kitchen package, which is not in the Windows installer. [How to turn it on](https://github.com/treehog2/kukkiri/blob/main/docs/linux.md) (thanks to @sh202603 for the idea, [#77](https://github.com/treehog2/kukkiri/discussions/77))
+- kiyo-ltx now also runs on 6 GB NVIDIA cards from the RTX 30 series on, slowly, for videos up to 1080p ([#67](https://github.com/treehog2/kukkiri/issues/67))
+- kukkiri-apply: a small Windows program that applies patch files, for people without kukkiri. No install, no GPU. Download `kukkiri-apply-0.19.5-windows.zip` below, unzip, start it. [Details](https://github.com/treehog2/kukkiri/blob/main/docs/patches.md)
+- Patch files are no longer alpha: every later version applies the patches made by earlier ones
+
+### Improvements
+
+- `--full-frame` works at 1080p on 16 GB GPUs, and needs less GPU memory on every card (thanks to @sh202603 for the analysis, [#87](https://github.com/treehog2/kukkiri/issues/87))
+- The log says how kiyo-ltx runs on your GPU
+- kiyo-ltx starts faster and no longer pauses partway through a video to recompile for a shorter scene (thanks to @361586 for the idea, [#91](https://github.com/treehog2/kukkiri/pull/91))
+- Temporary files can go to another drive: set the environment variable `KUKKIRI_TEMP` to a folder there ([#89](https://github.com/treehog2/kukkiri/issues/89))
+
+### Fixes
+
+- A long video restored in parts goes on from its finished parts after kukkiri is updated, instead of starting over
+- Sleep or shut down when done: the saved log shows what happened after the last video, and the app says why if Windows refuses ([#85](https://github.com/treehog2/kukkiri/issues/85))
+
+## 0.19.4
+
+### New
+
+- The app keeps its list of videos when it is closed: the next time it opens, the list is back with what is finished, stopped or failed, and Start goes on with the rest. The arrow on **Remove** has **Remove finished videos**
+
+### Fixes
+
+- The Advanced settings scroll when the window is too short for them, as on small or high-DPI screens, instead of being cut off, and the mouse wheel no longer changes a setting by accident ([#84](https://github.com/treehog2/kukkiri/pull/84), thanks to @shouchidazhugan-crypto)
+- kiyo-ltx needs far less GPU memory on AMD GPUs without a memory-efficient attention in PyTorch ([#72](https://github.com/treehog2/kukkiri/issues/72))
+- When the finished file comes out without its video track, the restored video is kept and the error says where ([#71](https://github.com/treehog2/kukkiri/issues/71))
+- When a long video restored in parts stops because its output cannot be written, the error says why, and that starting it again goes on from the finished parts ([#78](https://github.com/treehog2/kukkiri/issues/78))
+
+## 0.19.3
+
+### Fixes
+
+- kiyo-ltx on smaller GPUs restores long videos in one go again, as fast as 0.19.1. To use less disk space instead (slower), set the environment variable `KUKKIRI_SPLIT` to `1` ([#69](https://github.com/treehog2/kukkiri/issues/69))
+
+## 0.19.2
+
+### New
+
+- Portable mode on Windows: with a folder named `data` in the install folder, kukkiri keeps its settings, logs and temporary files there, so it can run from an external drive. [How to set it up](https://github.com/treehog2/kukkiri/blob/main/docs/windows.md#portable-mode) ([#57](https://github.com/treehog2/kukkiri/issues/57))
+- AMD: the Radeon 8060S / 8050S of Ryzen AI Max processors, and, untested, the RX 7600 and the graphics of other recent Ryzen processors (890M / 880M, 860M / 840M, 780M / 760M) ([#54](https://github.com/treehog2/kukkiri/issues/54)). AMD users download the full installer once for this update
+
+### Improvements
+
+- kiyo-ltx runs in one pass on 12 GB GPUs up to 1080p and on 16 GB GPUs above it: 12 to 32 % faster, and Watch works during the restore. If other programs leave too little GPU memory, it carries on in three passes by itself ([#59](https://github.com/treehog2/kukkiri/issues/59))
+- kiyo-ltx in passes (on smaller GPUs) restores videos of 45 minutes or more in 30-minute parts: temporary files take about 11 GB for most videos instead of 22 GB per hour of video, and an interrupted restore resumes. NVIDIA only ([#66](https://github.com/treehog2/kukkiri/issues/66))
+
+### Fixes
+
+- kiyo-v4 no longer runs out of GPU memory on GPUs with 12 to 16 GB, and is faster there ([#59](https://github.com/treehog2/kukkiri/issues/59))
+- Temporary files left behind by a stopped or crashed restore are deleted when the next restore starts ([#55](https://github.com/treehog2/kukkiri/issues/55))
+- The harmless `[Torch-TensorRT] - WARNING The logger passed into createInferRuntime` message is gone ([#61](https://github.com/treehog2/kukkiri/issues/61))
+
+## 0.19.1
+
+### Fixes
+
+- kiyo-ltx no longer runs out of GPU memory on videos above 1080p on GPUs with 12 to 20 GB ([#58](https://github.com/treehog2/kukkiri/issues/58))
+
+## 0.19.0
+
+### New
+
+- New model kiyo-ltx-v1.2: more stable restorations. With kiyo-ltx-v1.1 already downloaded, it is a download of about 1.3 GB.
+- New detector (detector v2): incremental improvement on finding more mosaics; used by every model, a one-time download of about 206 MB. `--detector v1` keeps the previous one
+- Restored videos record in their `comment` tag which kukkiri version, model and settings made them
+- `--live` now works with videos of 15 minutes or more restored in parts, and with `--gpus`: an interrupted restore resumes, and its live stream with it
+
+### Fixes
+
+- kiyo-ltx on GPUs with 12 to 20 GB keeps part of the model on the card instead of copying all of it for every clip: faster, most of all where copies to the GPU are slow
+
 ## 0.18.1
 
 ### New

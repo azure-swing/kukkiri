@@ -43,8 +43,8 @@ from typing import Callable
 import cv2
 import numpy as np
 
-from kukkiri.errors import FFmpegError
-from kukkiri.video_io import MP4_AUDIO, subtitle_codecs, subtitle_options
+from kukkiri.errors import FFmpegError, NoVideoTrack
+from kukkiri.video_io import MP4_AUDIO, probe, subtitle_codecs, subtitle_options
 from tpu.video_io import (
     EVEN,
     FROM_BGR,
@@ -259,6 +259,28 @@ def plan_gop_segments_for_window(
     return segments
 
 
+def _av_open_read(path: Path):
+    """Open a media container for reading with PyAV, tolerating non-UTF-8 metadata tags (e.g. Shift-JIS)."""
+    import av
+
+    try:
+        return av.open(str(path), metadata_errors="replace")
+    except TypeError:
+        return av.open(str(path))
+
+
+def _clamp_monotonic_dts(pkt, prev_dts: int | None) -> int:
+    """Ensure packet DTS strictly increases (prevents libavformat mux errors on repeated timestamps)."""
+    dts = int(pkt.dts)
+    if prev_dts is not None and dts <= prev_dts:
+        step = prev_dts + 1 - dts
+        pkt.dts = dts + step
+        if pkt.pts is not None:
+            pkt.pts = int(pkt.pts) + step
+        return dts + step
+    return dts
+
+
 def extract_sub_gop_spans(
     win_path: Path,
     gop_index: GopIndex,
@@ -281,7 +303,7 @@ def extract_sub_gop_spans(
     win_pts0 = gop_index.gops[window.start_gop].start_pts
     base_frame = window.start_frame
 
-    inp = av.open(str(win_path))
+    inp = _av_open_read(win_path)
     try:
         iv = inp.streams.video[0]
         seg_i = 0
@@ -292,6 +314,7 @@ def extract_sub_gop_spans(
         paths.append(cur_path)
 
         shift = gop_index.gops[cur_seg.start_gop].start_pts - win_pts0
+        prev_dts: int | None = None
         rel_pkt_idx = 0
         try:
             for pkt in inp.demux(iv):
@@ -309,12 +332,14 @@ def extract_sub_gop_spans(
                     ov = out.add_stream_from_template(iv)
                     paths.append(cur_path)
                     shift = gop_index.gops[cur_seg.start_gop].start_pts - win_pts0
+                    prev_dts = None
 
                 if global_idx >= cur_seg.start_frame:
                     pkt.stream = ov
                     if pkt.pts is not None:
                         pkt.pts -= shift
                     pkt.dts -= shift
+                    prev_dts = _clamp_monotonic_dts(pkt, prev_dts)
                     out.mux(pkt)
                 rel_pkt_idx += 1
         finally:
@@ -348,7 +373,7 @@ def index_gops(src_path: Path) -> GopIndex:
             bit_rate=0, total_frames=0, gops=(), compatible=False, reason="PyAV not installed",
         )
 
-    c = av.open(str(src_path))
+    c = _av_open_read(src_path)
     try:
         if not c.streams.video:
             return GopIndex(
@@ -1662,7 +1687,7 @@ def extract_gop_spans(
     if not segments:
         return paths
 
-    inp = av.open(str(src_path))
+    inp = _av_open_read(src_path)
     try:
         iv = inp.streams.video[0]
         seg_i = 0
@@ -1673,6 +1698,7 @@ def extract_gop_spans(
         paths.append(cur_path)
 
         shift = gop_index.gops[cur_seg.start_gop].start_pts
+        prev_dts: int | None = None
         pkt_idx = 0
         try:
             for pkt in inp.demux(iv):
@@ -1689,12 +1715,14 @@ def extract_gop_spans(
                     ov = out.add_stream_from_template(iv)
                     paths.append(cur_path)
                     shift = gop_index.gops[cur_seg.start_gop].start_pts
+                    prev_dts = None
 
                 if pkt_idx >= cur_seg.start_frame:
                     pkt.stream = ov
                     if pkt.pts is not None:
                         pkt.pts -= shift
                     pkt.dts -= shift
+                    prev_dts = _clamp_monotonic_dts(pkt, prev_dts)
                     out.mux(pkt)
                 pkt_idx += 1
         finally:
@@ -1917,6 +1945,7 @@ def concat_gop_segments(
     codec_name: str,
     work_dir: Path,
     subtitles: Path | None = None,
+    comment: str | None = None,
     ffmpeg: str = "ffmpeg",
 ) -> None:
     """Losslessly concatenate clean + restored GOP segments (MP4 or pre-wrapped TS) with audio & subtitles."""
@@ -1960,20 +1989,43 @@ def concat_gop_segments(
 
     tag_args = ["-tag:v", "hev1" if hevc else "avc3"] if is_mp4 else []
     mp4_flags = ["-movflags", "+faststart"] if is_mp4 else []
+    comment_args = ["-metadata", f"comment={comment}"] if comment else []
 
-    cmd = [
-        ffmpeg, "-y", "-nostdin", "-loglevel", "error",
-        "-f", "concat", "-safe", "0", "-i", str(lst),
-        "-i", str(audio_src),
-        *sub_inputs,
-        "-map", "0:v:0", "-map", "1:a?",
-        "-c:v", "copy",
-        *tag_args,
-        *audio_args,
-        *sub_opts,
-        *mp4_flags,
-        str(dst_path),
-    ]
-    proc = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
+    def _run_mux(a_args: list[str], s_in: list[str], s_opt: list[str]) -> subprocess.CompletedProcess[str]:
+        cmd = [
+            ffmpeg, "-y", "-nostdin", "-loglevel", "error",
+            "-f", "concat", "-safe", "0", "-i", str(lst),
+            "-i", str(audio_src),
+            *s_in,
+            "-map", "0:v:0", "-map", "1:a?",
+            "-c:v", "copy",
+            *tag_args,
+            *a_args,
+            *s_opt,
+            *comment_args,
+            *mp4_flags,
+            str(dst_path),
+        ]
+        return subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
+
+    proc = _run_mux(audio_args, sub_inputs, sub_opts)
+    if (proc.returncode != 0 or not dst_path.is_file()) and sub_opts:
+        logger.warning(
+            "TPU smart-remux: could not keep subtitles (%s); retrying without subtitles",
+            proc.stderr.strip()[-300:],
+        )
+        sub_inputs, sub_opts = [], []
+        proc = _run_mux(audio_args, [], [])
+    if (proc.returncode != 0 or not dst_path.is_file()) and audio_args == ["-c:a", "copy"] and audio_codecs:
+        logger.warning(
+            "TPU smart-remux: audio stream-copy failed (%s); retrying with AAC re-encode",
+            proc.stderr.strip()[-300:],
+        )
+        proc = _run_mux(["-c:a", "aac", "-b:a", "192k"], sub_inputs, sub_opts)
     if proc.returncode != 0 or not dst_path.is_file():
         raise FFmpegError(f"failed to concat smart-remux segments: {proc.stderr[-1500:]}")
+    try:
+        probe(dst_path)
+    except NoVideoTrack as e:
+        dst_path.unlink(missing_ok=True)
+        raise FFmpegError(f"smart-remux output has no video track: {e}") from None

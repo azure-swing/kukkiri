@@ -10,7 +10,7 @@ from kukkiri import ltx
                                  "CUDA error: out of memory"])
 def test_out_of_memory_is_raised(err):
     r = ltx.LtxRestorer.__new__(ltx.LtxRestorer)
-    r.compiled = True
+    r.compiled, r.device = True, torch.device("cpu")
 
     def boom(n):
         raise RuntimeError(err)
@@ -24,7 +24,7 @@ def test_out_of_memory_is_raised(err):
 def test_other_errors_reload_uncompiled_with_the_same_settings(monkeypatch, version):
     r = ltx.LtxRestorer.__new__(ltx.LtxRestorer)
     r.compiled, r.weights_dir, r.device, r.resident_blocks = True, "w", torch.device("cpu"), 0
-    r.strength, r.adapter, r.map_blocks, r.version = 0.7, "a", True, version
+    r.strength, r.adapter, r.map_blocks, r.version, r.low_memory = 0.7, "a", True, version, True
     calls, inits = [], []
 
     def warm_clips(n):
@@ -41,5 +41,5 @@ def test_other_errors_reload_uncompiled_with_the_same_settings(monkeypatch, vers
     r.warm(8)
     assert calls == [8, 8]
     assert inits == [(("w", "cpu"), {"compile": False, "resident_blocks": 0, "strength": 0.7, "adapter": "a",
-                                     "map_blocks": True, "version": version})]
+                                     "map_blocks": True, "version": version, "low_memory": True})]
 

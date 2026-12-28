@@ -60,6 +60,7 @@ def plan(src: Path, n_parts: int, fps: float, n_frames: int, cut_tv: float, stri
 
 JOB_SUFFIX = ".kukkiri-job"
 TRUNCATED_EXIT = 86
+PASSES_EXIT = 87
 
 
 def job_dir(dst: Path) -> Path:
@@ -86,21 +87,26 @@ def lock_path(job: Path) -> Path:
     return job.with_name(job.name + ".lock")
 
 
+def lock_file(f) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        f.seek(0)
+        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 def _lock(job: Path):
     import errno
 
     job.parent.mkdir(parents=True, exist_ok=True)
     f = open(lock_path(job), "a+")
     try:
-        if os.name == "nt":
-            import msvcrt
-
-            f.seek(0)
-            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_file(f)
+        if os.name != "nt":
             try:
                 same = os.stat(lock_path(job)).st_ino == os.fstat(f.fileno()).st_ino
             except FileNotFoundError:
@@ -144,14 +150,35 @@ def _identity(src: Path, cfg, threshold: float | None, weights_dir: Path, sectio
     from dataclasses import asdict
 
     from kukkiri import __version__
+    from kukkiri.remaster import made_with
 
     import json
 
     st = Path(src).stat()
-    ident = {"source": str(Path(src).resolve()), "size": st.st_size, "mtime": int(st.st_mtime), "config": asdict(cfg),
+    meta = made_with(cfg, weights_dir)
+    config = {k: v for k, v in asdict(cfg).items() if v is not None or k not in ("custom_lora", "custom_detector")}
+    ident = {"source": str(Path(src).resolve()), "size": st.st_size, "mtime": int(st.st_mtime), "config": config,
              "threshold": threshold, "weights": str(Path(weights_dir).resolve()), "section": section,
-             "kukkiri": __version__}
+             "kukkiri": __version__, "detector": meta["detector"]}
+    custom = {k: meta[k] for k in ("lora_hash", "detector_hash") if meta.get(k)}
+    if custom:
+        ident["custom"] = custom
+    if os.environ.get("KUKKIRI_LTX_NVFP4") == "1":
+        ident["nvfp4"] = True
     return json.loads(json.dumps(ident))
+
+
+OLDEST_PARTS_VERSION = "0.19.2"
+
+
+def _same_job(saved: dict, ident: dict) -> bool:
+    from kukkiri.update import newer
+
+    if not isinstance(saved, dict) or {**saved, "kukkiri": ident["kukkiri"]} != ident:
+        return False
+    was, now = str(saved.get("kukkiri")), ident["kukkiri"]
+    return was == now or (".dev" not in was and newer(now, was)
+                          and (was == OLDEST_PARTS_VERSION or newer(was, OLDEST_PARTS_VERSION)))
 
 
 def _assign(bounds: list[list[int]], gpus: list[int]) -> dict[int, list[int]]:
@@ -217,7 +244,7 @@ def run_parts(job: Path, parts: list[int], weights_dir: Path, ffmpeg: str = "ffm
 
     from kukkiri import health
     from kukkiri.errors import SourceTruncated
-    from kukkiri.remaster import RemasterConfig, _remaster_once
+    from kukkiri.remaster import RemasterConfig, _one_pass_out_of_memory, _remaster_once
 
     threading.Thread(target=_exit_with_parent, daemon=True).start()
     meta = json.loads((job / "job.json").read_text())
@@ -227,23 +254,33 @@ def run_parts(job: Path, parts: list[int], weights_dir: Path, ffmpeg: str = "ffm
         if (job / f"part{i:03d}.json").exists():
             continue
 
-        def progress(ev, i=i):
-            if ev.stage == "remaster":
-                health.write_json({"part": i, "done": ev.frames_done})
+        a, b = meta["parts"][i]
+        want = len(range(-(-a // meta["stride"]) * meta["stride"], b, meta["stride"]))
+        passes = []
+
+        def progress(ev, i=i, want=want, passes=passes):
+            if ev.stage in ("detect", "ltx"):
+                passes[:] = [True]
+                health.write_json({"part": i, "done": int(want * ev.pct / 100), "early": True})
+            elif ev.stage == "remaster":
+                health.write_json({"part": i, "done": int(want * min(ev.pct, 100.0) / 100) if passes else ev.frames_done})
 
         health.forward = lambda line, i=i: health.write_json({"part": i, "health": f"part {i + 1} of {len(meta['parts'])}: {line}"})
 
-        a, b = meta["parts"][i]
         try:
             r = _remaster_once(meta["readable"], out, weights_dir, config=cfg, threshold=meta["identity"]["threshold"],
                                ffmpeg=ffmpeg, progress=progress, frame_range=(a, b), part=True,
                                original=meta["cap_source"])
-            want = len(range(-(-a // meta["stride"]) * meta["stride"], b, meta["stride"]))
             if r.frames != want and not _short_end_ok(r.frames, want, i, meta):
                 raise SourceTruncated(r.frames, want, meta["fps"])
         except SourceTruncated as e:
             print(f"part {i}: {e}", file=sys.stderr, flush=True)
             sys.exit(TRUNCATED_EXIT)
+        except Exception as e:
+            if not _one_pass_out_of_memory(e):
+                raise
+            print(f"part {i}: kiyo-ltx ran out of GPU memory in one pass: {e}", file=sys.stderr, flush=True)
+            sys.exit(PASSES_EXIT)
         _fsync(out)
         _write_json(job / f"part{i:03d}.json", r.to_dict())
         health.write_json({"part": i, "finished": True})
@@ -277,6 +314,10 @@ class JobBusy(RuntimeError):
 BUSY_EXIT = 4
 
 
+class _InPasses(Exception):
+    pass
+
+
 class _Truncated(Exception):
 
     def __init__(self, expected: int):
@@ -286,7 +327,7 @@ class _Truncated(Exception):
 
 def remaster_split(src, dst, weights_dir, *, config, gpus: list[int], part_minutes: float = 10.0,
                    threshold: float | None = None, ffmpeg: str = "ffmpeg", progress=None, original=None,
-                   section=None, restart: bool = False, subtitles=None, **_):
+                   section=None, restart: bool = False, subtitles=None, live_dir=None, **_):
     import shutil
 
     job = job_dir(dst)
@@ -308,14 +349,23 @@ def remaster_split(src, dst, weights_dir, *, config, gpus: list[int], part_minut
         job.mkdir(exist_ok=True)
         if restart:
             _clear(job)
+        def once(repaired):
+            try:
+                return _split_once(src, dst, weights_dir, config, gpus, part_minutes, threshold, ffmpeg, progress, original,
+                                   section, repaired=repaired, subtitles=subtitles, live_dir=live_dir)
+            except _InPasses:
+                print("kiyo-ltx ran out of GPU memory in one pass: going on in passes", file=sys.stderr, flush=True)
+                os.environ["KUKKIRI_LTX_STAGED"] = "1"
+                os.environ.setdefault("KUKKIRI_LTX_RESIDENT_BLOCKS", "0")
+                return _split_once(src, dst, weights_dir, config, gpus, part_minutes, threshold, ffmpeg, progress, original,
+                                   section, repaired=repaired, subtitles=subtitles, live_dir=live_dir)
+
         try:
-            r = _split_once(src, dst, weights_dir, config, gpus, part_minutes, threshold, ffmpeg, progress, original,
-                            section, repaired=None, subtitles=subtitles)
+            r = once(None)
         except _Truncated as t:
             print("a part ended early (a damaged source): restoring again from a repaired copy", file=sys.stderr,
                   flush=True)
-            r = _split_once(src, dst, weights_dir, config, gpus, part_minutes, threshold, ffmpeg, progress, original,
-                            section, repaired=t.expected, subtitles=subtitles)
+            r = once(t.expected)
         shutil.rmtree(job, ignore_errors=True)
         return r
     except BaseException:
@@ -327,7 +377,7 @@ def remaster_split(src, dst, weights_dir, *, config, gpus: list[int], part_minut
 
 
 def _split_once(src, dst, weights_dir, cfg, gpus, part_minutes, threshold, ffmpeg, progress, original, section,
-                repaired: int | None, subtitles=None):
+                repaired: int | None, subtitles=None, live_dir=None):
     import json
     import shutil
     import subprocess
@@ -335,8 +385,8 @@ def _split_once(src, dst, weights_dir, cfg, gpus, part_minutes, threshold, ffmpe
     import time
 
     from kukkiri.device import nvidia
-    from kukkiri.mux import LiveMuxer
-    from kukkiri.remaster import ProgressEvent, RemasterResult, _output_size, remaster, stream_rate
+    from kukkiri.mux import LiveMuxer, output_comment
+    from kukkiri.remaster import ProgressEvent, RemasterResult, _output_size, made_with, remaster, stream_rate
     from kukkiri.video_io import frame_repeats, probe
     from kukkiri.video_io_gpu import gpu_readable_source, repair_source
 
@@ -352,6 +402,7 @@ def _split_once(src, dst, weights_dir, cfg, gpus, part_minutes, threshold, ffmpe
     src, dst, weights_dir = Path(src), Path(dst), Path(weights_dir)
     given = Path(original) if original else src
     job = job_dir(dst)
+    comment = output_comment(made_with(cfg, weights_dir))
     ident = _identity(given, cfg, threshold, weights_dir, section)
     meta_path = job / "job.json"
     try:
@@ -360,9 +411,11 @@ def _split_once(src, dst, weights_dir, cfg, gpus, part_minutes, threshold, ffmpe
         meta = None
     if meta is None:
         _clear(job)
-    if meta is not None and (meta.get("identity") != ident or (repaired is not None and not meta.get("repaired"))):
+    if meta is not None and (not _same_job(meta.get("identity"), ident) or (repaired is not None and not meta.get("repaired"))):
         _clear(job)
         meta = None
+    if meta is not None:
+        meta["identity"] = ident
     if progress:
         progress(ProgressEvent(0.0, "preparing", 0, 0))
     readable = Path(meta["readable"]) if meta is not None else None
@@ -388,7 +441,7 @@ def _split_once(src, dst, weights_dir, cfg, gpus, part_minutes, threshold, ffmpe
     if not n_src:
         _clear(job)
         return remaster(src, dst, weights_dir, config=cfg, threshold=threshold, ffmpeg=ffmpeg, progress=progress,
-                        subtitles=subtitles, **({"original": original} if original else {}))
+                        subtitles=subtitles, live_dir=live_dir, **({"original": original} if original else {}))
     height, width = int(info.get("height") or 0), int(info.get("width") or 0)
     scale_to = None if cfg.vr else _output_size(height, width, cfg.max_pixels)
     if meta is None:
@@ -437,6 +490,7 @@ def _split_once(src, dst, weights_dir, cfg, gpus, part_minutes, threshold, ffmpe
     stop = threading.Event()
     errors: list[str] = []
     truncated: list[int] = []
+    in_passes: list[int] = []
     progress_parts: dict[int, int] = {}
 
     def fail(msg: str) -> None:
@@ -471,7 +525,8 @@ def _split_once(src, dst, weights_dir, cfg, gpus, part_minutes, threshold, ffmpe
                     if "health" in msg:
                         print(f"\n{name}: {msg['health']}", file=sys.stderr, flush=True)
                         continue
-                    started.set()
+                    if not msg.get("early"):
+                        started.set()
                     if msg.get("finished"):
                         done[msg["part"]] = n_out(*bounds[msg["part"]])
                         finished[msg["part"]].set()
@@ -480,6 +535,8 @@ def _split_once(src, dst, weights_dir, cfg, gpus, part_minutes, threshold, ffmpe
                 p.wait()
             if p.returncode == TRUNCATED_EXIT:
                 truncated.append(g)
+            if p.returncode == PASSES_EXIT:
+                in_passes.append(g)
             if p.returncode != 0:
                 tail = log_path.read_text(errors="replace").splitlines()[-300:]
                 print(f"\n--- end of {log_path.name} ({name}) ---\n" + "\n".join(tail) + f"\n--- end of {log_path.name} ---",
@@ -541,6 +598,8 @@ def _split_once(src, dst, weights_dir, cfg, gpus, part_minutes, threshold, ffmpe
                     if errors:
                         if truncated and repaired is None:
                             raise _Truncated(n_src)
+                        if in_passes and os.environ.get("KUKKIRI_LTX_STAGED") is None:
+                            raise _InPasses()
                         raise RuntimeError(errors[0])
                     want, r = None, None
                     if ended:
@@ -554,7 +613,7 @@ def _split_once(src, dst, weights_dir, cfg, gpus, part_minutes, threshold, ffmpe
                     if mux is None and held and r:
                         mux = LiveMuxer(readable, dst, fps_out, total_out / fps_out, ffmpeg=ffmpeg, sar=info.get("sar"),
                                         size=(r["width"], r["height"]), rotation=info.get("rotation", 0),
-                                        codec=cfg.codec, subtitles=subtitles)
+                                        codec=cfg.codec, subtitles=subtitles, comment=comment, live_dir=live_dir)
                         mux_size = (r["width"], r["height"])
                         for d in held:
                             mux.stdin.write(d)
@@ -570,7 +629,7 @@ def _split_once(src, dst, weights_dir, cfg, gpus, part_minutes, threshold, ffmpe
                             if size:
                                 mux = LiveMuxer(readable, dst, fps_out, total_out / fps_out, ffmpeg=ffmpeg,
                                                 sar=info.get("sar"), size=size, rotation=info.get("rotation", 0),
-                                                codec=cfg.codec, subtitles=subtitles)
+                                                codec=cfg.codec, subtitles=subtitles, comment=comment, live_dir=live_dir)
                                 mux_size = size
                                 for d in held:
                                     mux.stdin.write(d)
@@ -592,7 +651,7 @@ def _split_once(src, dst, weights_dir, cfg, gpus, part_minutes, threshold, ffmpe
         if mux is None:
             raise RuntimeError("nothing to join")
         mux.stdin.flush()
-    except BaseException:
+    except BaseException as e:
         stop.set()
         started.set()
         with plock:
@@ -611,7 +670,10 @@ def _split_once(src, dst, weights_dir, cfg, gpus, part_minutes, threshold, ffmpe
             if t.is_alive():
                 t.join()
         if mux is not None:
-            mux.kill()
+            why = mux.failure()
+            mux.kill(resumable=True)
+            if why and isinstance(e, OSError):
+                raise RuntimeError(f"{why}. The finished parts are kept: start it again to go on from them") from e
         raise
     if progress:
         progress(ProgressEvent(99.0, "remux", total_out, total_out, 5.0))

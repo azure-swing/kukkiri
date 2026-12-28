@@ -2,9 +2,9 @@
 
 Usage:
     python -m tpu check
-    python -m tpu download-weights [weights_dir] --model kiyo-ltx-v1.1
-    python -m tpu restore input.mp4 -o restored.mp4 --model kiyo-ltx-v1.1
-    python -m tpu benchmark --model kiyo-ltx-v1.1 --quant w8a16 --frames 97
+    python -m tpu download-weights [weights_dir] --model kiyo-ltx-v1.2
+    python -m tpu restore input.mp4 -o restored.mp4 --model kiyo-ltx-v1.2
+    python -m tpu benchmark --model kiyo-ltx-v1.2 --quant w8a16 --frames 97
 """
 
 from __future__ import annotations
@@ -20,7 +20,17 @@ import threading
 import time
 from pathlib import Path
 
-from kukkiri.weights import MODELS, default_dir, is_ltx, missing, version_of
+from kukkiri.weights import (
+    DEFAULT_DETECTOR,
+    DETECTOR_NAMES,
+    MODELS,
+    default_dir,
+    detector_name,
+    is_ltx,
+    missing,
+    select_detector,
+    version_of,
+)
 from tpu.pipeline import TpuConfig, TpuProgressEvent, restore_video
 from tpu.runtime import DEFAULT_LTX_FRAME_BUCKETS, configure_xla_cache, detect_tpu, preferred_compute_dtype
 from tpu.video_io import probe_ffmpeg_capabilities
@@ -43,6 +53,7 @@ def _default_output(src: Path, model: str) -> Path:
 
 
 def _cmd_check(args: argparse.Namespace) -> int:
+    select_detector(args.detector)
     info = detect_tpu()
     cache = configure_xla_cache(args.xla_cache)
     ff = probe_ffmpeg_capabilities(args.ffmpeg)
@@ -65,6 +76,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
         "ffmpeg_encoders": ff["encoders"],
         "pyav": ff["pyav"],
         "model": f"kiyo-{ver}",
+        "detector": detector_name(ver),
         "weights_dir": str(wdir),
         "weights_missing": miss,
     }
@@ -83,20 +95,21 @@ def _parse_buckets(spec: str) -> tuple[int, ...]:
 
 
 def _cmd_download(args: argparse.Namespace) -> int:
+    det_name = select_detector(args.detector)
     ver = version_of(args.model)
     dest = Path(args.folder) if args.folder else default_dir(ver)
     info = detect_tpu()
     do_precompile = (args.precompile is True) or (args.precompile is None and info.is_tpu and is_ltx(ver))
 
     if not do_precompile:
-        download_weights_fast(dest, version=ver, repair=args.repair, ltx_only=args.ltx_only)
+        download_weights_fast(dest, version=ver, detector=det_name, repair=args.repair, ltx_only=args.ltx_only)
         return 0
 
     cache_dir = configure_xla_cache(args.xla_cache)
     dtype = preferred_compute_dtype(info)
     buckets = _parse_buckets(args.precompile_buckets)
     print(
-        f"Downloading kiyo-{ver} into {dest} while precompiling XLA cache ({cache_dir}) "
+        f"Downloading kiyo-{ver} (detector {det_name}) into {dest} while precompiling XLA cache ({cache_dir}) "
         f"on {info.summary} (buckets={buckets}, quant={args.quant}, attention={args.attention})..."
     )
 
@@ -206,6 +219,7 @@ def _cmd_download(args: argparse.Namespace) -> int:
         download_weights_fast(
             dest,
             version=ver,
+            detector=det_name,
             repair=args.repair,
             ltx_only=args.ltx_only,
             on_file_ready=_on_file,
@@ -334,6 +348,7 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
 
 
 def _cmd_restore(args: argparse.Namespace) -> int:
+    det_name = select_detector(args.detector)
     src = Path(args.input)
     if not src.is_file():
         print(f"error: input file not found: {src}", file=sys.stderr)
@@ -342,6 +357,7 @@ def _cmd_restore(args: argparse.Namespace) -> int:
 
     cfg = TpuConfig(
         model=args.model,
+        detector=det_name,
         quant_mode=args.quant,
         attention_backend=args.attention,
         detector_backend=args.detector_backend,
@@ -394,7 +410,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     # check
     pc = sub.add_parser("check", help="Check TPU hardware, XLA cache, FFmpeg, and weights")
-    pc.add_argument("--model", default="kiyo-ltx-v1.1", choices=MODELS)
+    pc.add_argument("--model", default="kiyo-ltx-v1.2", choices=MODELS)
+    pc.add_argument(
+        "--detector",
+        default=None,
+        choices=DETECTOR_NAMES,
+        help=f"Restore detector version (default: KUKKIRI_DETECTOR or {DEFAULT_DETECTOR}; v1: original shipped detector)",
+    )
     pc.add_argument("--weights", default=None)
     pc.add_argument("--xla-cache", default=None)
     pc.add_argument("--ffmpeg", default="ffmpeg")
@@ -403,7 +425,13 @@ def build_parser() -> argparse.ArgumentParser:
     # download-weights
     pd = sub.add_parser("download-weights", help="Download and verify model weights from Hugging Face")
     pd.add_argument("folder", nargs="?", default=None)
-    pd.add_argument("--model", default="kiyo-ltx-v1.1", choices=MODELS)
+    pd.add_argument("--model", default="kiyo-ltx-v1.2", choices=MODELS)
+    pd.add_argument(
+        "--detector",
+        default=None,
+        choices=DETECTOR_NAMES,
+        help=f"Restore detector version (default: KUKKIRI_DETECTOR or {DEFAULT_DETECTOR}; v1: original shipped detector)",
+    )
     pd.add_argument("--repair", action="store_true")
     pd.add_argument("--ltx-only", action="store_true", help="Download only LTX transformer/VAE/prompt/LoRA files")
     pd.add_argument("--xla-cache", default=None, help="Persistent XLA cache directory for overlapped precompilation")
@@ -434,7 +462,7 @@ def build_parser() -> argparse.ArgumentParser:
     pa.set_defaults(func=_cmd_benchmark_attention)
 
     pb = sub.add_parser("benchmark", help="Benchmark compiled TPU steady-state throughput")
-    pb.add_argument("--model", default="kiyo-ltx-v1.1", choices=MODELS)
+    pb.add_argument("--model", default="kiyo-ltx-v1.2", choices=MODELS)
     pb.add_argument("--weights", default=None)
     pb.add_argument("--quant", default="w8a16", choices=("w8a16", "w8a8", "both"))
     pb.add_argument("--attention", default="auto", choices=("auto", "pallas", "flash", "jax"), help="LTX attention backend")
@@ -447,7 +475,13 @@ def build_parser() -> argparse.ArgumentParser:
     pr = sub.add_parser("restore", help="Restore mosaic-censored video on Google TPU")
     pr.add_argument("input", help="Input video file")
     pr.add_argument("-o", "--output", default=None, help="Output video path (.mp4 or .mkv)")
-    pr.add_argument("--model", default="kiyo-ltx-v1.1", choices=MODELS)
+    pr.add_argument("--model", default="kiyo-ltx-v1.2", choices=MODELS)
+    pr.add_argument(
+        "--detector",
+        default=None,
+        choices=DETECTOR_NAMES,
+        help=f"Restore detector version (default: KUKKIRI_DETECTOR or {DEFAULT_DETECTOR}; v1: original shipped detector)",
+    )
     pr.add_argument("--weights", default=None, help="Weights directory")
     pr.add_argument("--quant", default="w8a16", choices=("w8a16", "w8a8"), help="LTX INT8 linear mode on TPU")
     pr.add_argument("--attention", default="auto", choices=("auto", "pallas", "flash", "jax"), help="LTX attention backend")

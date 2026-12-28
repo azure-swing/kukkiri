@@ -15,6 +15,7 @@ from pathlib import Path
 from kukkiri.constants import HF_REPO, PUBLIC_REPO, hf_hub
 
 LATEST_URL = f"https://api.github.com/repos/{PUBLIC_REPO}/releases/latest"
+RELEASES_URL = f"https://api.github.com/repos/{PUBLIC_REPO}/releases?per_page=30"
 URL_ENV = "KUKKIRI_UPDATE_URL"
 RUNTIME_FILE = "runtime.txt"
 STAGED, OLD, MARKER = "kukkiri.new", "kukkiri.old", "kukkiri-update.json"
@@ -97,6 +98,24 @@ def latest_url() -> str:
     return os.environ.get(URL_ENV) or LATEST_URL
 
 
+def releases_url() -> str | None:
+    return None if os.environ.get(URL_ENV) else RELEASES_URL
+
+
+def notes_since(releases, installed: str, latest: str) -> str | None:
+    found = {}
+    for api in releases if isinstance(releases, list) else []:
+        if not isinstance(api, dict) or api.get("draft") or api.get("prerelease"):
+            continue
+        tag = str(api.get("tag_name") or "")
+        if re.fullmatch(r"v?\d+\.\d+\.\d+", tag) and newer(v := tag.lstrip("v"), installed) and not newer(v, latest):
+            found[v] = changes(str(api.get("body") or ""))
+    if len(found) < 2:
+        return None
+    order = sorted(found, key=lambda v: tuple(int(x) for x in v.split(".")), reverse=True)
+    return "\n\n".join(f"## {v}\n\n{found[v]}" for v in order)
+
+
 def changes(notes: str | None) -> str:
     text = re.sub(r"\A\s*Windows: \[download[^\n]*\n", "", (notes or "").replace("\r\n", "\n"))
     cut = [m.start() for m in re.finditer(r"^## Install[ \t]*$", text, flags=re.M)]
@@ -127,10 +146,14 @@ def parse(api: dict, amd: bool = False) -> Release | None:
 
 def newer(version: str, installed: str) -> bool:
     def parts(v: str):
-        return tuple(int(x) for x in v.lstrip("v").split("."))
+        m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:\.dev(\d+))?", v.lstrip("v"))
+        if m is None:
+            raise ValueError(v)
+        dev = m[4]
+        return (int(m[1]), int(m[2]), int(m[3]), 0 if dev is not None else 1, int(dev or 0))
 
     try:
-        return parts(version) > parts(installed)
+        return installed.lstrip("v") != "0.0.0.dev0" and parts(version) > parts(installed)
     except ValueError:
         return False
 

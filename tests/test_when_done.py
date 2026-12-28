@@ -9,7 +9,7 @@ from kukkiri import gui
 
 
 def test_power_commands():
-    assert gui.power_command("shutdown", "win32") == ["shutdown", "/s", "/t", "0"]
+    assert gui.power_command("shutdown", "win32") == ["shutdown", "/s", "/f", "/t", "0"]
     assert gui.power_command("sleep", "win32") is None
     assert gui.power_command("shutdown", "linux") == ["systemctl", "poweroff"]
     assert gui.power_command("sleep", "linux") == ["systemctl", "suspend"]
@@ -56,3 +56,24 @@ def test_only_a_queue_that_finished_by_itself_acts(window):
 def test_no_shut_down_on_a_mac():
     assert ("Shut down", "shutdown") in gui.WHEN_DONE or gui.MAC
     assert not (gui.MAC and any(v == "shutdown" for _, v in gui.WHEN_DONE))
+
+
+def test_a_refused_power_command_is_reported(monkeypatch):
+    import subprocess
+    import types
+
+    monkeypatch.setattr(gui, "power_command", lambda action: ["shutdown", "/s", "/t", "0"])
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: types.SimpleNamespace(returncode=5, stdout="", stderr="Access is denied.(5)"))
+    with pytest.raises(OSError, match="exited with 5: Access is denied"):
+        gui._power("shutdown")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: types.SimpleNamespace(returncode=0, stdout="", stderr=""))
+    gui._power("shutdown")
+
+
+def test_what_happened_is_in_the_saved_log(window, monkeypatch):
+    monkeypatch.delattr(window, "_when_done")
+    monkeypatch.setattr(gui, "WHEN_DONE_WAIT_S", 1)
+    monkeypatch.setattr(gui, "_power", lambda action: (_ for _ in ()).throw(OSError("refused")))
+    window._when_done("shutdown")
+    saved = "\n".join(window._full_log)
+    assert "when done: shutdown" in saved and "shutting down" in saved and "Could not do it: refused" in saved

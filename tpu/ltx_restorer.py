@@ -1,4 +1,4 @@
-"""Pure JAX IC-LoRA diffusion restorer (kiyo-ltx-v1.1 / kiyo-ltx-v1) for Google TPU v6e.
+"""Pure JAX IC-LoRA diffusion restorer (kiyo-ltx-v1.2 / kiyo-ltx-v1.1 / kiyo-ltx-v1) for Google TPU v6e.
 
 Implements the inference pipeline from ``kukkiri.ltx.LtxRestorer`` without PyTorch:
 - BGR uint8 -> RGB [-1, 1] -> Causal 3D VAE encode (NDHWC)
@@ -220,7 +220,7 @@ class JaxLtxRestorer:
         self,
         weights_dir: str | Path,
         *,
-        version: str | None = "ltx-v1.1",
+        version: str | None = "ltx-v1.2",
         strength: float = 1.0,
         adapter: Path | None = None,
         quant_mode: QuantMode = "w8a16",

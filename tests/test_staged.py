@@ -107,3 +107,56 @@ def test_a_clip_file_is_deleted_once_it_is_put_back(tmp_path):
 
     out = staged.ReplayLtx({(1, 5): p}).restore_clip(Tr(), [5, 6], None)
     assert np.array_equal(out, clip) and not p.exists()
+
+
+def test_a_killed_restores_temporary_folder_goes_at_the_next_start(tmp_path):
+    import os
+    import subprocess
+    import sys
+    import time
+
+    from kukkiri import remaster
+
+    code = ("import sys, time; from kukkiri.remaster import _make_work; print(_make_work(sys.argv[1]), flush=True); "
+            "time.sleep(600)")
+    p = subprocess.Popen([sys.executable, "-c", code, str(tmp_path)], stdout=subprocess.PIPE, text=True)
+    try:
+        theirs = remaster.Path(p.stdout.readline().strip())
+        mine = remaster._make_work(tmp_path)
+        for d in (theirs, mine):
+            (d / "ltx").mkdir()
+            os.utime(d, (time.time() - 7 * 86400,) * 2)
+        remaster.sweep_stale_work(tmp_path)
+        assert theirs.exists() and mine.exists()
+    finally:
+        p.kill()
+        p.wait()
+    remaster.sweep_stale_work(tmp_path)
+    assert not theirs.exists() and mine.exists()
+    remaster._remove_work(mine)
+    assert not mine.exists()
+
+
+def test_a_folder_made_a_moment_ago_is_left_alone(tmp_path):
+    from kukkiri import remaster
+
+    d = tmp_path / "kukkiri_new"
+    d.mkdir()
+    (d / remaster.IN_USE).touch()
+    remaster.sweep_stale_work(tmp_path)
+    assert d.exists()
+
+
+def test_a_restore_that_fails_early_leaves_no_folder(tmp_path, monkeypatch):
+    import pytest
+
+    from kukkiri import remaster
+
+    def fail(*a, **k):
+        remaster._make_work(tmp_path)
+        raise RuntimeError("could not load the models")
+
+    monkeypatch.setattr(remaster, "_restore_once", fail)
+    with pytest.raises(RuntimeError):
+        remaster._remaster_once("in.mp4", "out.mp4", tmp_path)
+    assert not list(tmp_path.glob("kukkiri_*")) and not remaster._HELD

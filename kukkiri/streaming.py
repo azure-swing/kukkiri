@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import queue
+import threading
 import time
 
 import numpy as np
@@ -10,9 +11,11 @@ from kukkiri import limits
 from kukkiri.constants import RESTORE_CROP_SIZE
 from kukkiri.device import cuda_record, cuda_stream, gpu_lock, on_stream
 from kukkiri.geometry import (
+    BLEND_GRID,
     CLIP,
     SEAM,
     ClipCanvas,
+    blend_alpha,
     blend_mask,
     build_clip_canvas,
     build_clip_canvas_gpu,
@@ -90,6 +93,9 @@ def _crop(canvas, pads, sizes, rect, fish, eye, scale):
 
 
 def _sum_crops(parts):
+    if len(parts) == 1:
+        _, canvas, pads, sizes, rect, fish, eye, scale = parts[0]
+        return _crop(canvas, pads, sizes, rect, fish, eye, scale), None, rect
     s = tot = old = None
     for w, canvas, pads, sizes, rect, fish, eye, scale in parts:
         crop = _crop(canvas, pads, sizes, rect, fish, eye, scale)
@@ -148,6 +154,81 @@ def _match_mean_blocks() -> float:
         return MATCH_MEAN_BLOCKS
 
 
+def _alpha_on(mask, rect, frame_hw, device, made=None):
+    import cv2
+    import torch
+    import torch.nn.functional as F
+
+    if mask is None:
+        return torch.from_numpy(blend_mask(mask, rect, frame_hw)).to(device).permute(2, 0, 1)
+    a = made[2].result() if made is not None and made[0] is mask and made[1] == rect else blend_alpha(mask, rect, frame_hw)
+    hw = (rect[3] - rect[1], rect[2] - rect[0])
+    if device.type != "cuda":
+        if a.shape != hw:
+            a = cv2.resize(a, (hw[1], hw[0]), interpolation=cv2.INTER_LINEAR)
+        return torch.from_numpy(a).to(device)[None]
+    a = torch.from_numpy(a).to(device)[None]
+    return a if a.shape[1:] == hw else F.interpolate(a[None], size=hw, mode="bilinear", align_corners=False)[0]
+
+
+ALPHAS_AHEAD_MB = 256
+
+
+class AlphasAhead:
+
+    def __init__(self, frame_hw: tuple[int, int]):
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.frame_hw = frame_hw
+        self._f = max(1, mosaic_block(frame_hw[0]) // BLEND_GRID)
+        self._room = ALPHAS_AHEAD_MB * 2**20
+        self._made: dict = {}
+        self._waiting: dict = {}
+        self._lock = threading.Lock()
+        self._pool = ThreadPoolExecutor(1, thread_name_prefix="kukkiri-mask")
+
+    def put(self, tr, sp, wts, cc) -> None:
+        with self._lock:
+            for k, fi in enumerate(sp):
+                mask = tr.masks.get(fi)
+                if mask is None or wts.get(fi, 0.0) <= 0:
+                    continue
+                key, rect = (tr.track_id, fi), cc.rects[k]
+                got = self._made.get(key) or self._waiting.get(key)
+                if got is not None and got[0] is mask and got[1] == rect:
+                    continue
+                self._drop(key)
+                x0, y0, x1, y1 = rect
+                self._waiting[key] = (mask, rect, 4 * -(-(y1 - y0) // self._f) * -(-(x1 - x0) // self._f))
+            self._start()
+
+    def take(self, key):
+        with self._lock:
+            made = self._drop(key)
+            self._start()
+        return made
+
+    def close(self, cancel: bool = False) -> None:
+        self._pool.shutdown(wait=False, cancel_futures=cancel)
+
+    def _drop(self, key):
+        self._waiting.pop(key, None)
+        made = self._made.pop(key, None)
+        if made is not None:
+            self._room += made[3]
+        return made
+
+    def _start(self) -> None:
+        while self._waiting:
+            key = next(iter(self._waiting))
+            mask, rect, size = self._waiting[key]
+            if size > self._room and self._made:
+                return
+            del self._waiting[key]
+            self._room -= size
+            self._made[key] = (mask, rect, self._pool.submit(blend_alpha, mask, rect, self.frame_hw), size)
+
+
 def _layer_over(layer: dict, rect, crop, m, frame_hw) -> None:
     import torch
 
@@ -155,11 +236,13 @@ def _layer_over(layer: dict, rect, crop, m, frame_hw) -> None:
         layer["color"] = torch.zeros((3, *frame_hw), device=crop.device)
         layer["alpha"] = torch.zeros((1, *frame_hw), device=crop.device)
     x0, y0, x1, y1 = rect
+    layer.setdefault("rects", []).append(rect)
     for name, over in (("color", crop), ("alpha", 1.0)):
         layer[name][:, y0:y1, x0:x1] = layer[name][:, y0:y1, x0:x1] * (1.0 - m) + over * m
 
 
-def _blend_frame_gpu(fi: int, tracks: "list[Track]", acc: dict, frame: np.ndarray, frame_hw, layer: dict | None = None) -> bool:
+def _blend_frame_gpu(fi: int, tracks: "list[Track]", acc: dict, frame: np.ndarray, frame_hw, layer: dict | None = None,
+                     ahead: AlphasAhead | None = None) -> bool:
     import torch
 
     touched = False
@@ -168,19 +251,20 @@ def _blend_frame_gpu(fi: int, tracks: "list[Track]", acc: dict, frame: np.ndarra
     cover = None
     for tr in tracks:
         key = (tr.track_id, fi)
+        made = ahead.take(key) if ahead is not None else None
         if key not in acc:
             continue
         s, tot, rect = _sum_crops(acc.pop(key))
         x0, y0, x1, y1 = rect
         fix = fi in tr.ltx_frames
-        m = torch.from_numpy(blend_mask(tr.masks.get(fi), rect, frame_hw)).to(s.device).permute(2, 0, 1)
+        m = _alpha_on(tr.masks.get(fi), rect, frame_hw, s.device, made)
         valid = None
         if isinstance(tot, torch.Tensor):
             crop = s / tot.clamp_min(1e-6)
             valid = tot > 0
             m = m * valid
         else:
-            crop = s / max(tot, 1e-6)
+            crop = s if tot is None else s / max(tot, 1e-6)
         w = tr.fade.get(fi)
         if w is not None:
             c = cover[:, y0:y1, x0:x1] if cover is not None else torch.zeros_like(m[:1])
@@ -195,7 +279,7 @@ def _blend_frame_gpu(fi: int, tracks: "list[Track]", acc: dict, frame: np.ndarra
                 crop = _match_local_mean(crop, region, valid, sigma)
             if layer is not None:
                 _layer_over(layer, rect, crop, m, frame_hw)
-            frame[y0:y1, x0:x1] = (region * (1.0 - m) + crop * m).round().clamp(0, 255).to(torch.uint8).permute(1, 2, 0)
+            frame[y0:y1, x0:x1] = torch.lerp(region, crop, m).round_().clamp_(0, 255).to(torch.uint8).permute(1, 2, 0)
             touched = True
             continue
         region = torch.from_numpy(np.ascontiguousarray(frame[y0:y1, x0:x1])).to(crop.device).permute(2, 0, 1).float()
@@ -295,6 +379,7 @@ def restore_stream(source: JobSource, frames, restorer, sink, min_ahead: int = 2
     pending, by_frame = source.pending, source.by_frame
     frame_hw = getattr(frames, "hw", None) or frames[0].shape[:2]
     acc: dict = {}
+    ahead = AlphasAhead(frame_hw)
     touched: set[int] = set()
     nxt = 0
 
@@ -324,7 +409,7 @@ def restore_stream(source: JobSource, frames, restorer, sink, min_ahead: int = 2
                 trs = by_frame.pop(nxt, ())
             layer = {} if layer_sink else None
             if trs and _blend_frame_gpu(nxt, sorted(trs, key=lambda t: (nxt in t.fade, t.start, t.track_id)), acc, f, frame_hw,
-                                        layer):
+                                        layer, ahead):
                 touched.add(nxt)
             if layer_sink:
                 layer_sink(nxt, layer)
@@ -484,6 +569,7 @@ def restore_stream(source: JobSource, frames, restorer, sink, min_ahead: int = 2
             for k in small:
                 _, tr, sp, _ = group[k]
                 ccs[k] = _bcc(tr, sp, frames, CANVAS_SIZE)
+                ahead.put(tr, sp, group[k][3], ccs[k])
             token = limits.begin()
             try:
                 with gpu_lock():
@@ -503,6 +589,7 @@ def restore_stream(source: JobSource, frames, restorer, sink, min_ahead: int = 2
                 ccs[k] = build_fixed_canvas_gpu(tr, sp, frames, ltx.canvas)
             else:
                 ccs[k] = fixed_canvas_layout(tr, sp, frame_hw, ltx.canvas)
+            ahead.put(tr, sp, wts, ccs[k])
             if getattr(ltx, "needs_pixels", True) and not getattr(tr, "fisheye", None):
                 lead = lead_canvas(prev, ccs[k], frames, ltx.canvas) if prev else None
                 outs[k] = ltx.restore_clip(tr, sp, ccs[k], lead)
@@ -561,6 +648,10 @@ def restore_stream(source: JobSource, frames, restorer, sink, min_ahead: int = 2
             run_full()
     except BaseException as e:
         err.append(e)
+        ahead.close(cancel=True)
+        stop_watch.set()
+        for th in threads:
+            th.join(timeout=30)
         raise
     while True:
         try:
@@ -575,8 +666,10 @@ def restore_stream(source: JobSource, frames, restorer, sink, min_ahead: int = 2
         th.join(timeout=30 if err else None)
     stop_watch.set()
     if err:
+        ahead.close(cancel=True)
         raise err[0]
     flush()
+    ahead.close()
     if os.environ.get("KUKKIRI_TIMING"):
         print("tail timing", {k: (round(v, 2) if isinstance(v, float) else v) for k, v in tstats.items()}, flush=True)
     return touched

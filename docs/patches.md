@@ -11,7 +11,8 @@ kukkiri restore movie.mp4 --patch
 ```
 
 Next to the restored video (`movie.kukkiri-<model>.mp4`) this also writes `movie.kukkiri-<model>.patch.mkv`.
-A patch that fails is not written; the restore itself still finishes.
+A patch that fails is not written; the restore itself still finishes. `KUKKIRI_PATCH_QUALITY` sets the quality of the
+patch's picture (x264's CRF; by default 18 below 720p and 24 from 720p up; lower is sharper and bigger).
 
 ## Apply one
 
@@ -37,14 +38,20 @@ ffprobe -v error -show_entries format_tags=KUKKIRI_PATCH -of default=nw=1 movie.
 
 ### Without kukkiri
 
-For a video at a steady frame rate of 30 fps or less, plain ffmpeg can apply a patch too:
+On Windows, `kukkiri-apply-<version>-windows.zip` on the [releases page](https://github.com/treehog2/kukkiri/releases)
+is a small program that only applies patches: no install, no GPU, ffmpeg included. Unzip it, start `kukkiri-apply.exe`,
+pick the original video and the patch file (or drop both on the window) and press Apply. It does what `kukkiri apply`
+does, for any frame rate, and checks the original the same way.
+
+On a Mac or Linux, for a video at a steady frame rate of 30 fps or less, plain ffmpeg can apply a patch too:
 
 ```
 ffmpeg -i movie.mp4 -itsoffset -0.001 -i movie.kukkiri-<model>.patch.mkv -filter_complex "[1:v:1]scale=iw*2:ih*2:flags=bilinear[m];[1:v:0][m]alphamerge[p];[0:v]format=yuv420p[o];[o][p]overlay=format=yuv420" -map "0:a?" -c:a copy -c:v libx264 -crf 16 restored.mp4
 ```
 
 It does not check that the original is the right file, and it does not handle videos above 30 fps or with an uneven
-frame rate: use `kukkiri apply` for those.
+frame rate: use `kukkiri apply` or kukkiri-apply for those. For a patch made before 0.19.7, put `erosion,` before
+`scale=` (`[1:v:1]erosion,scale=…`), or its restored areas get a thin dark outline.
 
 ## The same original, exactly
 

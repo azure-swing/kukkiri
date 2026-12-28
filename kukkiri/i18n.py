@@ -6,6 +6,7 @@ _STRINGS = {
     "Add videos": ("동영상 추가", "添加视频", "新增影片"),
     "Add folder": ("폴더 추가", "添加文件夹", "新增資料夾"),
     "Remove": ("제거", "移除", "移除"),
+    "Remove finished videos": ("완료된 영상 제거", "移除已完成的视频", "移除已完成的影片"),
     "Move up": ("위로 이동", "上移", "上移"),
     "Move down": ("아래로 이동", "下移", "下移"),
     "Advanced": ("고급", "高级", "進階"),
@@ -256,11 +257,10 @@ _STRINGS = {
     "Cutting section": ("구간 자르는 중", "正在截取片段", "正在擷取片段"),
     "Cancelled": ("취소됨", "已取消", "已取消"),
     "Stopped": ("중지됨", "已停止", "已停止"),
-    "With kiyo-ltx on a GPU with less than 15 GB of memory (20 GB for videos above 1080p) the video is restored in "
-    "passes and written in the last one: Watch turns on near the end.": (
-        "메모리가 15GB 미만인 GPU(1080p를 넘는 동영상은 20GB 미만)에서 kiyo-ltx는 여러 단계로 복원하며 마지막 단계에서 동영상을 기록합니다. 보기 버튼은 거의 끝날 때 켜집니다.",
-        "在显存少于 15 GB（高于 1080p 的视频为 20 GB）的 GPU 上，kiyo-ltx 分多遍修复，并在最后一遍写入视频：观看按钮会在接近结束时才可用。",
-        "在顯示記憶體少於 15 GB（高於 1080p 的影片為 20 GB）的 GPU 上，kiyo-ltx 分多次修復，並在最後一次寫入影片：觀看按鈕會在接近結束時才可用。",
+    "With kiyo-ltx on this GPU the video is written in steps, so Watch can take a while to turn on.": (
+        "이 GPU에서 kiyo-ltx는 동영상을 단계별로 기록하므로 보기 버튼이 켜지기까지 시간이 걸릴 수 있습니다.",
+        "在这块 GPU 上，kiyo-ltx 分步写入视频，所以观看按钮可能要过一会儿才可用。",
+        "在這張 GPU 上，kiyo-ltx 分步寫入影片，所以觀看按鈕可能要過一會兒才可用。",
     ),
     "Watch": ("보기", "观看", "觀看"),
     "Play the video being restored while it is restored": (
@@ -335,10 +335,10 @@ _STRINGS = {
         "찾음 (직접 다운로드): 복원을 시작할 때 확인하고 준비합니다", "已找到（手动下载）：开始修复时检查并准备", "已找到（手動下載）：開始修復時檢查並準備"),
     "{model} on this machine": ("이 컴퓨터에서 {model}", "本机上的 {model}", "本機上的 {model}"),
     "needs an NVIDIA or AMD GPU: pick {other}": ("NVIDIA 또는 AMD GPU가 필요합니다: {other}을(를) 선택하세요", "需要 NVIDIA 或 AMD GPU：请选择 {other}", "需要 NVIDIA 或 AMD GPU：請選擇 {other}"),
-    "needs a GPU with 8 GB or more ({gb} GB here): pick {other}": (
-        "8 GB 이상의 GPU가 필요합니다 (현재 {gb} GB): {other}을(를) 선택하세요",
-        "需要 8 GB 或以上显存的 GPU（本机 {gb} GB）：请选择 {other}",
-        "需要 8 GB 或以上顯示記憶體的 GPU（本機 {gb} GB）：請選擇 {other}",
+    "needs a GPU with {min} GB or more ({gb} GB here): pick {other}": (
+        "{min} GB 이상의 GPU가 필요합니다 (현재 {gb} GB): {other}을(를) 선택하세요",
+        "需要 {min} GB 或以上显存的 GPU（本机 {gb} GB）：请选择 {other}",
+        "需要 {min} GB 或以上顯示記憶體的 GPU（本機 {gb} GB）：請選擇 {other}",
     ),
     "runs ({gb} GB GPU), slower than on 32 GB; for VR video pick {other}": (
         "실행 가능 ({gb} GB GPU), 32 GB보다 느림; VR 동영상은 {other}을(를) 선택하세요",
@@ -368,6 +368,59 @@ _STRINGS = {
         "尚未完成：首次修复会多花 10 到 20 分钟",
         "尚未完成：首次修復會多花 10 到 20 分鐘",
     ),
+    "+ Custom…": ("+ 사용자 지정…", "+ 自定义…", "+ 自訂…"),
+    "custom": ("사용자 지정", "自定义", "自訂"),
+    "Remove this custom model from the list (its folder stays as it is)": (
+        "이 사용자 지정 모델을 목록에서 제거합니다 (폴더는 그대로 둡니다)",
+        "从列表中移除此自定义模型（其文件夹保持不变）",
+        "從清單中移除此自訂模型（其資料夾保持不變）",
+    ),
+    "A LoRA needs kiyo-ltx, which does not run on this computer": (
+        "LoRA에는 kiyo-ltx가 필요하며, 이 컴퓨터에서는 실행되지 않습니다",
+        "LoRA 需要 kiyo-ltx，而它无法在这台电脑上运行",
+        "LoRA 需要 kiyo-ltx，而它無法在這台電腦上執行",
+    ),
+    "{folder} is not a folder kukkiri can read": (
+        "{folder}은(는) kukkiri가 읽을 수 있는 폴더가 아닙니다", "{folder} 不是 kukkiri 可以读取的文件夹", "{folder} 不是 kukkiri 可以讀取的資料夾"),
+    "more than one LoRA in this folder ({files}): keep one": (
+        "이 폴더에 LoRA가 둘 이상 있습니다 ({files}): 하나만 남기세요",
+        "此文件夹中有多个 LoRA（{files}）：请只保留一个",
+        "此資料夾中有多個 LoRA（{files}）：請只保留一個",
+    ),
+    "no detector or LoRA in this folder": ("이 폴더에 감지기나 LoRA가 없습니다", "此文件夹中没有检测器或 LoRA", "此資料夾中沒有偵測器或 LoRA"),
+    "{file} is damaged or not a {kind} file": (
+        "{file}이(가) 손상되었거나 {kind} 파일이 아닙니다", "{file} 已损坏或不是 {kind} 文件", "{file} 已損壞或不是 {kind} 檔案"),
+    "{file} holds no LoRA layers (lora_A / lora_B pairs)": (
+        "{file}에 LoRA 레이어(lora_A / lora_B 쌍)가 없습니다",
+        "{file} 中没有 LoRA 层（lora_A / lora_B 对）",
+        "{file} 中沒有 LoRA 層（lora_A / lora_B 對）",
+    ),
+    "{file} does not fit {model}: the model has no layer {layer}": (
+        "{file}이(가) {model}에 맞지 않습니다: 모델에 {layer} 레이어가 없습니다",
+        "{file} 与 {model} 不匹配：模型中没有 {layer} 层",
+        "{file} 與 {model} 不相符：模型中沒有 {layer} 層",
+    ),
+    "{file} does not fit {model}: layer {layer} is {got} in the file and {want} in the model": (
+        "{file}이(가) {model}에 맞지 않습니다: {layer} 레이어가 파일에서는 {got}, 모델에서는 {want}입니다",
+        "{file} 与 {model} 不匹配：{layer} 层在文件中为 {got}，在模型中为 {want}",
+        "{file} 與 {model} 不相符：{layer} 層在檔案中為 {got}，在模型中為 {want}",
+    ),
+    "{file} needs its detector.json (the settings it was trained with) next to it": (
+        "{file} 옆에 detector.json(학습에 사용한 설정)이 있어야 합니다",
+        "{file} 旁边需要有它的 detector.json（训练时使用的设置）",
+        "{file} 旁邊需要有它的 detector.json（訓練時使用的設定）",
+    ),
+    "{file} is a {kind} detector: kukkiri needs {want}": (
+        "{file}은(는) {kind} 감지기입니다: kukkiri에는 {want}이(가) 필요합니다",
+        "{file} 是 {kind} 检测器：kukkiri 需要 {want}",
+        "{file} 是 {kind} 偵測器：kukkiri 需要 {want}",
+    ),
+    "{file} is not a {want} detector (layer {layer})": (
+        "{file}은(는) {want} 감지기가 아닙니다 ({layer} 레이어)",
+        "{file} 不是 {want} 检测器（{layer} 层）",
+        "{file} 不是 {want} 偵測器（{layer} 層）",
+    ),
+    "kiyo-{version} does not take a LoRA": ("kiyo-{version}은(는) LoRA를 사용할 수 없습니다", "kiyo-{version} 不能使用 LoRA", "kiyo-{version} 不能使用 LoRA"),
 }
 _COLUMN = {"ko": 0, "zh_CN": 1, "zh_TW": 2}
 _lang = "en"

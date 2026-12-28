@@ -13,8 +13,8 @@ import torch.nn.functional as F
 
 from kukkiri.errors import FFmpegError, SourceTruncated
 from kukkiri.tools import tool
-from kukkiri.video_io import FROM_BGR, TO_BGR, frame_rate_mode, probe
-from kukkiri.video_io_gpu import VBR_PEAK, SharedFrameStore
+from kukkiri.video_io import FROM_BGR, TO_BGR, encoder_args, frame_rate_mode, probe
+from kukkiri.video_io_gpu import SharedFrameStore
 
 TAIL_S = 3.0
 REORDERED = 2
@@ -131,18 +131,6 @@ class FfmpegFrameStore(SharedFrameStore):
                 self._done = True
                 self.n = self._head
                 self._cv.notify_all()
-
-
-def encoder_args(codec: str, qp: int, max_bitrate: int | None) -> list[str]:
-    hevc = codec == "hevc"
-    if sys.platform == "darwin":
-        vt = ["-c:v", "hevc_videotoolbox"] if hevc else ["-c:v", "h264_videotoolbox", "-profile:v", "high"]
-        return [*vt, *(["-b:v", str(max_bitrate)] if max_bitrate else ["-q:v", "80"])]
-    lib = ["-c:v", "libx265" if hevc else "libx264", "-preset", "veryfast"]
-    if max_bitrate:
-        peak = str(int(max_bitrate * VBR_PEAK))
-        return [*lib, "-b:v", str(int(max_bitrate)), "-maxrate", peak, "-bufsize", peak]
-    return [*lib, "-crf", str(qp + 5 if hevc else qp)]
 
 
 class FfmpegVideoWriter:

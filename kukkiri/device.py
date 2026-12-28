@@ -38,7 +38,7 @@ def pick() -> Device:
 
 
 GPU_CHOICE_VARS = ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES")
-INTEGRATED_NAME = re.compile(r"Radeon(\s*\(TM\))?\s+(\d{3}M\s+)?Graphics\s*$", re.IGNORECASE)
+INTEGRATED_NAME = re.compile(r"Radeon(\s*\(TM\))?\s+(\d{3,4}[MS]\s+)?Graphics\s*$", re.IGNORECASE)
 GPU_LIST_TIMEOUT_S = 15
 GPU_LIST_MARK = "KUKKIRI_GPUS="
 GPU_LIST_CODE = """

@@ -414,6 +414,7 @@ def download_weights_fast(
     dest: Path,
     version: str = kweights.VERSION,
     *,
+    detector: str | None = None,
     base_url: str | None = None,
     repair: bool = False,
     ltx_only: bool = False,
@@ -432,6 +433,8 @@ def download_weights_fast(
       is fetched and ``on_file_ready(key, path)`` as each file lands on disk, allowing XLA
       precompilation to overlap with the network download.
     """
+    if detector is not None:
+        kweights.select_detector(detector)
     version = kweights.version_of(version)
     base = (base_url or f"{kweights._base()}/{version}").rstrip("/")
     dest = Path(dest)
@@ -460,6 +463,7 @@ def download_weights_fast(
             n
             for n, (local, _, _) in table.items()
             if keys[n] in allowed_keys
+            and kweights._needed(dest, version, keys[n])
             and not kweights.place(dest, version, local).is_file()
             and (kweights.NEEDS_ONNX or not local.endswith(".onnx"))
         ]
@@ -563,14 +567,17 @@ _ORIG_KWEIGHTS_DOWNLOAD = kweights.download
 
 def ensure_weights(
     weights_dir: Path | None,
-    model: str = "kiyo-ltx-v1.1",
+    model: str = "kiyo-ltx-v1.2",
     *,
+    detector: str | None = None,
     download_missing: bool = True,
     ltx_only: bool = False,
     strength: float = 1.0,
     log=print,
 ) -> tuple[Path, str]:
     """Ensure model weights exist on disk (using fast parallel download when not monkeypatched)."""
+    if detector is not None:
+        kweights.select_detector(detector)
     version = kweights.version_of(model)
     dest = Path(weights_dir) if weights_dir else kweights.default_dir(version)
     if download_missing:
@@ -586,7 +593,7 @@ def ensure_weights(
             missing = bool(kweights.missing(dest, version))
         if missing:
             if kweights.download is _ORIG_KWEIGHTS_DOWNLOAD:
-                download_weights_fast(dest, version=version, ltx_only=ltx_only, log=log)
+                download_weights_fast(dest, version=version, detector=detector, ltx_only=ltx_only, log=log)
             else:
                 kweights.download(dest, version=version, log=log)
         if extra and version in kweights.LORAS:
@@ -596,19 +603,31 @@ def ensure_weights(
 
 def detector_onnx_path(weights_dir: Path, version: str) -> Path:
     """Locate the official exported RF-DETR FP16 ONNX model for restoration."""
-    rdir = kweights.restore_detector_dir(weights_dir)
+    d = Path(weights_dir)
     rel = kweights.onnx_name(version)
+    own = kweights.own_restore_detector(d, version)
+    if own is not None:
+        cand_own = own / rel
+        if cand_own.is_file():
+            return cand_own
+    row = kweights.RELEASES.get(version, ("", {}))[1].get("detector-restore-b32-fp16.onnx")
+    if row is not None:
+        cand_rel = kweights.place(d, version, row[0])
+        if cand_rel.is_file():
+            return cand_rel
+    rdir = kweights.restore_detector_dir(d, version)
     cand = rdir / rel
     if cand.is_file():
         return cand
-    cand2 = Path(weights_dir) / rel
+    cand2 = d / rel
     if cand2.is_file():
         return cand2
     # Fallback search for any .onnx inside restore_detector_dir or weights_dir
-    for base in (rdir, Path(weights_dir)):
-        found = sorted(base.rglob("*.onnx"))
-        if found:
-            return found[0]
+    for base in (rdir, d):
+        if base.is_dir():
+            found = sorted(base.rglob("*.onnx"))
+            if found:
+                return found[0]
     raise FileNotFoundError(
         f"No RF-DETR ONNX model found under {weights_dir}. Run `python -m tpu download-weights --model kiyo-{version}`."
     )

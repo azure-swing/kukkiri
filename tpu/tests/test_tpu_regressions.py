@@ -392,3 +392,37 @@ def test_precompile_worker_symbols_importable() -> None:
     assert callable(JaxMosaicDetector)
     assert callable(precompile_ltx_denoise)
     assert callable(JaxLtxVae)
+
+
+def test_ltx_v12_and_detector_v2_v1_resolution(tmp_path: Path) -> None:
+    """Verify kiyo-ltx-v1.2 and detector v2/v1 ONNX path resolution and CLI defaults."""
+    from kukkiri import weights as kweights
+    from tpu.cli import build_parser
+    from tpu.weights import detector_onnx_path
+
+    parser = build_parser()
+    args_r = parser.parse_args(["restore", "input.mp4"])
+    assert args_r.model == "kiyo-ltx-v1.2"
+    assert args_r.detector is None
+    args_v1 = parser.parse_args(["download-weights", "--model", "kiyo-ltx-v1.2", "--detector", "v1"])
+    assert args_v1.model == "kiyo-ltx-v1.2"
+    assert args_v1.detector == "v1"
+
+    wdir = tmp_path / "ltx-v1.2"
+    v2_onnx = tmp_path / "detectors" / "detector-v2" / "export_b32_fp16" / "rfdetr-seg-medium.h16.onnx"
+    v1_onnx = wdir / "restore" / "export_b32_fp16" / "rfdetr-seg-medium.h16.onnx"
+    v2_onnx.parent.mkdir(parents=True, exist_ok=True)
+    v1_onnx.parent.mkdir(parents=True, exist_ok=True)
+    v2_onnx.write_bytes(b"v2")
+    v1_onnx.write_bytes(b"v1")
+
+    prev = kweights.detector_name("ltx-v1.2") or kweights.DEFAULT_DETECTOR
+    try:
+        kweights.select_detector("v2")
+        assert detector_onnx_path(wdir, "ltx-v1.2") == v2_onnx
+
+        kweights.select_detector("v1")
+        assert detector_onnx_path(wdir, "ltx-v1.2") == v1_onnx
+    finally:
+        kweights.select_detector(prev)
+

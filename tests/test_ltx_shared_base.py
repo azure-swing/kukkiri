@@ -9,7 +9,7 @@ V, PACK = "ltx-v1.1", "shared/ltx-2.5-22b-distilled"
 
 
 def test_the_version_with_a_dot_is_offered_and_kiyo_ltx_v1_is_unchanged():
-    assert w.MODELS == ["kiyo-v4", "kiyo-ltx-v1.1", "kiyo-ltx-v1", "kiyo-v3"]
+    assert w.MODELS == ["kiyo-v4", "kiyo-ltx-v1.2", "kiyo-ltx-v1.1", "kiyo-ltx-v1", "kiyo-v3"]
     assert w.version_of("kiyo-ltx-v1.1") == V and w.is_ltx(V) and w.version_of(None) == "v4"
     assert list(w.files("ltx-v1")) == [f"kiyo-ltx-v1-{k}" for k in w.RELEASES["ltx-v1"][1]]
     assert w._by_hand("d", "ltx-v1", "vae.safetensors") == [w.Path("d/kiyo-ltx-v1-vae.safetensors"),
@@ -43,6 +43,7 @@ def test_the_adapter_is_merged_at_the_strength_itself(tmp_path, strength):
 
 
 @pytest.mark.parametrize("version, strength, want", [("ltx-v1.1", 0.0, None), ("ltx-v1.1", 1.0, 1.0), ("ltx-v1.1", 0.7, 0.7),
+                                                     ("ltx-v1.2", 0.0, None), ("ltx-v1.2", 1.0, 1.0), ("ltx-v1.2", 0.7, 0.7),
                                                      ("ltx-v1", 0.0, -1.0), ("ltx-v1", 1.0, None), (None, 1.0, None)])
 def test_the_adapter_share_merged_at_load(monkeypatch, tmp_path, version, strength, want):
     import sys
@@ -73,7 +74,8 @@ def test_the_adapter_share_merged_at_load(monkeypatch, tmp_path, version, streng
 
 @pytest.fixture
 def release(monkeypatch):
-    blob = {k: (k.encode() * 60)[:n] for k, n in (("detector", 90), ("vae", 70), ("merged", 200), ("base", 210), ("lora", 50))}
+    blob = {k: (k.encode() * 60)[:n] for k, n in (("detector", 90), ("vae", 70), ("merged", 200), ("base", 210), ("lora", 50),
+                                                  ("lora2", 55))}
     row = lambda local, k: (local, len(blob[k]), hashlib.sha256(blob[k]).hexdigest())
     monkeypatch.setitem(w.RELEASES, "old", ("seg_medium", {
         "detector.safetensors": row("detector.safetensors", "detector"), "vae.safetensors": row("ltx-vae.safetensors", "vae"),
@@ -85,13 +87,17 @@ def release(monkeypatch):
     monkeypatch.setitem(w.PUBLISHED, "new.1", {"detector.safetensors": "old/kiyo-old-detector.safetensors",
                                                "vae.safetensors": "old/kiyo-old-vae.safetensors",
                                                "transformer.safetensors": "shared/base/base-int8.safetensors"})
+    monkeypatch.setitem(w.RELEASES, "new.2", ("seg_medium", {**w.RELEASES["new.1"][1],
+                                                             "lora.safetensors": row("ltx-new.2-lora.safetensors", "lora2")}))
+    monkeypatch.setitem(w.PUBLISHED, "new.2", w.PUBLISHED["new.1"])
     monkeypatch.setattr(w, "default_dir", lambda version=w.VERSION: w.Path("nowhere") / version)
     monkeypatch.setattr(w.urllib.request, "urlopen", lambda *a, **k: (_ for _ in ()).throw(OSError("offline")))
     fetched = []
 
     def fetch(url, part, size, log, **kw):
         fetched.append(url)
-        data = blob["base" if "base-int8" in url else "merged" if "transformer" in url else url.rsplit("-", 1)[1].split(".")[0]]
+        data = blob["base" if "base-int8" in url else "merged" if "transformer" in url else "lora2" if "new.2-lora" in url
+                    else url.rsplit("-", 1)[1].split(".")[0]]
         part.write_bytes(data)
         return hashlib.sha256(data), len(data)
 
@@ -115,6 +121,39 @@ def test_files_of_the_other_version_are_copied_not_downloaded(tmp_path, release)
     assert w.lora_path(root / "new.1", "new.1").read_bytes() == blob["lora"] and not (root / "new.1/shared").exists()
     assert {p.relative_to(root): p.read_bytes() for p in (root / "old").rglob("*") if p.is_file()} == before
     assert w.verify(root / "old", "old") == []
+
+
+@pytest.mark.parametrize("layout", ["a folder per version", "one folder"])
+def test_the_next_version_downloads_only_its_adapter(tmp_path, release, layout):
+    blob, fetched = release
+    root, hub = tmp_path / "models", "https://huggingface.co/treehog/kukkiri/resolve/main"
+    one, two = (root / "new.1", root / "new.2") if layout == "a folder per version" else (root, root)
+    w.download(one, version="new.1", log=lambda m: None)
+    before = {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    del fetched[:]
+    assert w.pending_bytes("new.2", two) == 55
+    assert w.copied_bytes("new.2", two) == (90 if one != two else 0)
+    w.download(two, version="new.2", log=lambda m: None)
+    assert fetched == [f"{hub}/new.2/kiyo-new.2-lora.safetensors"]
+    assert w.verify(two, "new.2") == [] and w.pending_bytes("new.2", two) == 0
+    assert w.lora_path(two, "new.2").read_bytes() == blob["lora2"]
+    assert w.ltx_paths(two, "new.2")[:2] == w.ltx_paths(one, "new.1")[:2]
+    after = {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    assert before.items() <= after.items() and w.verify(one, "new.1") == []
+    del fetched[:]
+    w.download(root / "old", version="old", log=lambda m: None)
+    assert [u.rsplit("/", 1)[1] for u in fetched] == [f"kiyo-old-{k}" for k in w.RELEASES["old"][1]]
+    assert w.verify(root / "old", "old") == [] and w.verify(two, "new.2") == []
+
+
+def test_kiyo_ltx_v1_2_is_v1_1_with_its_own_adapter():
+    new, old = w.RELEASES["ltx-v1.2"][1], w.RELEASES[V][1]
+    assert {k for k in new if new[k] != old[k]} == {"lora.safetensors"} and list(new) == list(old)
+    assert new["lora.safetensors"][0] == "ltx-v1.2-lora.safetensors" and w.has_adapter("ltx-v1.2") and "ltx-v1.2" not in w.LORAS
+    assert w._published("ltx-v1.2", "lora.safetensors") == "ltx-v1.2/kiyo-ltx-v1.2-lora.safetensors"
+    assert {k: w._published("ltx-v1.2", k) for k in new if k != "lora.safetensors"} == w.PUBLISHED[V]
+    assert w.ltx_paths(w.Path("m/ltx-v1.2"), "ltx-v1.2") == w.ltx_paths(w.Path("m/ltx-v1.1"), V)
+    assert w.lora_path(w.Path("m"), "ltx-v1.2") != w.lora_path(w.Path("m"), V)
 
 
 def test_without_the_other_version_everything_downloads_from_where_it_is_published(tmp_path, release):

@@ -3,8 +3,8 @@
 Side-by-side 180° VR videos (two square eyes next to each other) are restored with `--vr`, with any model:
 
 ```
-kukkiri restore input.mp4 --model kiyo-ltx-v1.1 --vr sbs
-kukkiri restore input.mp4 --model kiyo-ltx-v1.1 --vr sbs --vr-lens fisheye
+kukkiri restore input.mp4 --model kiyo-ltx-v1.2 --vr sbs
+kukkiri restore input.mp4 --model kiyo-ltx-v1.2 --vr sbs --vr-lens fisheye
 ```
 
 Each eye is searched at its full resolution with a detector trained on VR footage (downloaded on first use into the

@@ -39,7 +39,7 @@ import cv2
 import numpy as np
 
 from kukkiri.constants import RESTORE_CROP_SIZE
-from kukkiri.errors import FFmpegError, SourceTruncated
+from kukkiri.errors import FFmpegError, NoVideoTrack, SourceTruncated
 from kukkiri.geometry import (
     CLIP,
     LEAD,
@@ -54,8 +54,10 @@ from kukkiri.geometry import (
     mosaic_block,
     seam_weights,
 )
+from kukkiri.mux import output_comment
+from kukkiri.portable import own_temp
 from kukkiri.video_io import frame_repeats, probe
-from kukkiri.weights import is_ltx
+from kukkiri.weights import detector_name, is_ltx
 from tpu.basicvsrpp_jax import JaxVideoRestorer
 from tpu.detector_jax import Detection, DetectorBackend, JaxMosaicDetector
 from tpu.ltx_attention import AttentionBackend
@@ -110,7 +112,8 @@ SENSITIVITY_SCALES = {"low": 1.3, "normal": 1.0, "high": 0.7}
 
 @dataclass(frozen=True)
 class TpuConfig:
-    model: str = "kiyo-ltx-v1.1"
+    model: str = "kiyo-ltx-v1.2"
+    detector: str | None = None
     quant_mode: QuantMode = "w8a16"
     detector_backend: DetectorBackend = "auto"
     ltx_min_size: float = 0.09
@@ -750,9 +753,13 @@ def restore_video(
     dtype = preferred_compute_dtype(dev_info)
     logger.info("TPU pipeline starting on %s (dtype=%s, model=%s)", dev_info.summary, dtype, config.model)
 
+    own_temp()
     wdir, version = ensure_weights(
-        Path(weights_dir) if weights_dir else None, config.model,
-        ltx_only=config.full_frame, strength=config.ltx_strength,
+        Path(weights_dir) if weights_dir else None,
+        config.model,
+        detector=config.detector,
+        ltx_only=config.full_frame,
+        strength=config.ltx_strength,
     )
     use_ltx = is_ltx(version)
 
@@ -887,7 +894,7 @@ def _restore_once(
     # Build/reuse JAX models (all resident in TPU HBM!)
     if config.full_frame:
         if not use_ltx:
-            raise ValueError("--full-frame requires a kiyo-ltx model (e.g. kiyo-ltx-v1.1)")
+            raise ValueError("--full-frame requires a kiyo-ltx model (e.g. kiyo-ltx-v1.2)")
         # Multi-clip full-frame videos snap the final shorter clip to pad_len(CLIP)=97 so XLA
         # never triggers a second 48-layer DiT compilation just for the tail clip.
         n_frames_est = -(-n_frames_raw // stride) if n_frames_raw > 0 else 0
@@ -990,6 +997,7 @@ def _restore_once(
         rotation=info.get("rotation", 0),
         codec=codec,
         subtitles=subs,
+        comment=_tpu_output_comment(version, config, use_ltx),
     )
     idr_period = mux.idr_period(fps) if live_dir else fragment_idr_period(fps)
     writer = TpuVideoWriter(
@@ -1250,12 +1258,27 @@ def _restore_once(
     )
 
 
+def _tpu_output_comment(version: str, config: TpuConfig, use_ltx: bool) -> str:
+    from kukkiri import __version__
+
+    meta: dict[str, Any] = {
+        "kukkiri": f"{__version__}-tpu",
+        "model": f"kiyo-{version}",
+        "detector": None if config.full_frame else detector_name(version),
+        "sensitivity": None if config.full_frame else config.sensitivity,
+        "ltx_strength": config.ltx_strength if use_ltx else None,
+        "ltx_min_size": config.ltx_min_size if (use_ltx and not config.full_frame) else None,
+    }
+    return output_comment(meta)
+
+
 def _stream_copy_whole(
     src_path: Path,
     dst_path: Path,
     *,
     work: Path,
     subtitles: Path | None,
+    comment: str | None = None,
     ffmpeg: str,
 ) -> None:
     """Losslessly stream-copy a clean (zero-mosaic) video with audio and subtitles preserved."""
@@ -1265,34 +1288,74 @@ def _stream_copy_whole(
     dst_path.parent.mkdir(parents=True, exist_ok=True)
     is_mp4 = dst_path.suffix.lower() in (".mp4", ".mov")
     audio_src = ensure_muxable_audio(src_path, work, ffmpeg=ffmpeg) if is_mp4 else src_path
+    separate_audio = audio_src.resolve() != src_path.resolve()
     audio_codecs = _audio_codecs(audio_src)
     if not audio_codecs or not is_mp4 or all(c in MP4_AUDIO for c in audio_codecs):
         audio_args = ["-c:a", "copy"]
     else:
         audio_args = ["-c:a", "aac", "-b:a", "192k"]
 
+    extra_inputs: list[str] = []
+    if separate_audio:
+        extra_inputs = ["-i", str(audio_src)]
+        audio_map = "1:a?"
+    else:
+        audio_map = "0:a?"
+
     sub_inputs: list[str] = []
     sub_opts: list[str] = []
     if subtitles is not None:
-        same_src = subtitles.resolve() == audio_src.resolve()
-        sub_opts, _ = subtitle_options(subtitle_codecs(subtitles), dst_path, 0 if same_src else 1)
-        if sub_opts and not same_src:
+        if subtitles.resolve() == src_path.resolve():
+            sub_idx = 0
+        elif separate_audio and subtitles.resolve() == audio_src.resolve():
+            sub_idx = 1
+        else:
+            sub_idx = 2 if separate_audio else 1
             sub_inputs = ["-i", str(subtitles)]
+        sub_opts, _ = subtitle_options(subtitle_codecs(subtitles), dst_path, sub_idx)
+        if not sub_opts:
+            sub_inputs = []
 
-    cmd = [
-        ffmpeg, "-y", "-nostdin", "-loglevel", "error",
-        "-i", str(audio_src),
-        *sub_inputs,
-        "-map", "0:v:0", "-map", "0:a?",
-        "-c:v", "copy",
-        *audio_args,
-        *sub_opts,
-        *(["-movflags", "+faststart"] if is_mp4 else []),
-        str(dst_path),
-    ]
-    proc = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
+    comment_args = ["-metadata", f"comment={comment}"] if comment else []
+    mp4_flags = ["-movflags", "+faststart"] if is_mp4 else []
+
+    def _run_copy(a_args: list[str], s_in: list[str], s_opt: list[str]) -> subprocess.CompletedProcess[str]:
+        cmd = [
+            ffmpeg, "-y", "-nostdin", "-loglevel", "error",
+            "-i", str(src_path),
+            *extra_inputs,
+            *s_in,
+            "-map", "0:v:0", "-map", audio_map,
+            "-c:v", "copy",
+            *a_args,
+            *s_opt,
+            *comment_args,
+            *mp4_flags,
+            str(dst_path),
+        ]
+        return subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
+
+    proc = _run_copy(audio_args, sub_inputs, sub_opts)
+    if (proc.returncode != 0 or not dst_path.is_file()) and sub_opts:
+        logger.warning(
+            "TPU stream-copy: could not keep subtitles (%s); retrying without subtitles",
+            proc.stderr.strip()[-300:],
+        )
+        sub_inputs, sub_opts = [], []
+        proc = _run_copy(audio_args, [], [])
+    if (proc.returncode != 0 or not dst_path.is_file()) and audio_args == ["-c:a", "copy"] and audio_codecs:
+        logger.warning(
+            "TPU stream-copy: audio stream-copy failed (%s); retrying with AAC re-encode",
+            proc.stderr.strip()[-300:],
+        )
+        proc = _run_copy(["-c:a", "aac", "-b:a", "192k"], sub_inputs, sub_opts)
     if proc.returncode != 0 or not dst_path.is_file():
         raise FFmpegError(f"failed to stream-copy clean video: {proc.stderr[-1500:]}")
+    try:
+        probe(dst_path)
+    except NoVideoTrack as e:
+        dst_path.unlink(missing_ok=True)
+        raise FFmpegError(f"stream-copy output has no video track: {e}") from None
 
 
 def _restore_dirty_segment_decoupled(
@@ -1737,7 +1800,14 @@ def _try_smart_remux_all_first(
     if n_dirty == 0:
         if progress:
             progress(TpuProgressEvent(95.0, "remux", gop_index.total_frames, gop_index.total_frames, 1.0))
-        _stream_copy_whole(active_src, dst_path, work=work, subtitles=subs, ffmpeg=config.ffmpeg)
+        _stream_copy_whole(
+            active_src,
+            dst_path,
+            work=work,
+            subtitles=subs,
+            comment=_tpu_output_comment(version, config, use_ltx),
+            ffmpeg=config.ffmpeg,
+        )
         remaster_s = time.time() - t_remaster
         if progress:
             progress(TpuProgressEvent(100.0, "done", gop_index.total_frames, gop_index.total_frames, 0.0))
@@ -1931,6 +2001,7 @@ def _try_smart_remux_all_first(
         codec_name=gop_index.codec_name,
         work_dir=work,
         subtitles=subs,
+        comment=_tpu_output_comment(version, config, use_ltx),
         ffmpeg=config.ffmpeg,
     )
     logger.info("TPU smart-remux: lossless concat finished in %.2fs", time.time() - t_cat)
@@ -2061,7 +2132,14 @@ def _try_smart_remux_windowed(
             if w_dirty == 0:
                 if progress:
                     progress(TpuProgressEvent(95.0, "remux", gop_index.total_frames, gop_index.total_frames, 1.0))
-                _stream_copy_whole(active_src, dst_path, work=work, subtitles=subs, ffmpeg=config.ffmpeg)
+                _stream_copy_whole(
+                    active_src,
+                    dst_path,
+                    work=work,
+                    subtitles=subs,
+                    comment=_tpu_output_comment(version, config, use_ltx),
+                    ffmpeg=config.ffmpeg,
+                )
                 remaster_s = time.time() - t_remaster
                 if progress:
                     progress(TpuProgressEvent(100.0, "done", gop_index.total_frames, gop_index.total_frames, 0.0))
@@ -2266,7 +2344,14 @@ def _try_smart_remux_windowed(
             encode_pool.shutdown(wait=False, cancel_futures=True)
             if progress:
                 progress(TpuProgressEvent(95.0, "remux", gop_index.total_frames, gop_index.total_frames, 1.0))
-            _stream_copy_whole(active_src, dst_path, work=work, subtitles=subs, ffmpeg=config.ffmpeg)
+            _stream_copy_whole(
+                active_src,
+                dst_path,
+                work=work,
+                subtitles=subs,
+                comment=_tpu_output_comment(version, config, use_ltx),
+                ffmpeg=config.ffmpeg,
+            )
             remaster_s = time.time() - t_remaster
             if progress:
                 progress(TpuProgressEvent(100.0, "done", gop_index.total_frames, gop_index.total_frames, 0.0))
@@ -2337,6 +2422,7 @@ def _try_smart_remux_windowed(
         codec_name=gop_index.codec_name,
         work_dir=work,
         subtitles=subs,
+        comment=_tpu_output_comment(version, config, use_ltx),
         ffmpeg=config.ffmpeg,
     )
     logger.info("TPU smart-remux: lossless concat finished in %.2fs", time.time() - t_cat)
