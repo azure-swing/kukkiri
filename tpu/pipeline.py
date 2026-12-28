@@ -238,6 +238,33 @@ def _looks_mosaic_np(frame: np.ndarray | None, grid_mask: np.ndarray) -> bool:
     )
 
 
+def _edge_padded_np(color: np.ndarray, valid: np.ndarray, rects: list[tuple[int, int, int, int]] | None = None) -> np.ndarray:
+    """Zero-PyTorch NumPy/OpenCV equivalent of ``kukkiri.patch._edge_padded`` (writer v2)."""
+    from kukkiri.patch import EDGE_PAD
+
+    h, w = valid.shape[1:]
+    if not rects:
+        rows, cols = valid[0].any(1), valid[0].any(0)
+        if not bool(rows.any()):
+            return color
+        ys, xs = np.flatnonzero(rows), np.flatnonzero(cols)
+        rects = [(int(xs[0]), int(ys[0]), int(xs[-1]) + 1, int(ys[-1]) + 1)]
+    out = color.copy()
+    for x0, y0, x1, y1 in rects:
+        y0, y1 = max(y0 - EDGE_PAD, 0), min(y1 + EDGE_PAD, h)
+        x0, x1 = max(x0 - EDGE_PAD, 0), min(x1 + EDGE_PAD, w)
+        c = np.ascontiguousarray(out[:, y0:y1, x0:x1].transpose(1, 2, 0), dtype=np.float32)
+        m = valid[0, y0:y1, x0:x1].astype(np.float32)
+        for _ in range(EDGE_PAD):
+            num = cv2.boxFilter(c * m[..., None], cv2.CV_32F, (3, 3), normalize=True, borderType=cv2.BORDER_CONSTANT)
+            den = cv2.boxFilter(m, cv2.CV_32F, (3, 3), normalize=True, borderType=cv2.BORDER_CONSTANT)
+            grow = (den > 0.0) & (m == 0.0)
+            c = np.where(grow[..., None], num / np.maximum(den, 1e-6)[..., None], c)
+            m = np.maximum(m, grow.astype(np.float32))
+        out[:, y0:y1, x0:x1] = c.transpose(2, 0, 1)
+    return out
+
+
 def _make_tpu_patch_writer(path: Path, width: int, height: int, fps: float, meta: dict, ffmpeg: str = "ffmpeg"):
     """Zero-PyTorch ``PatchWriter`` operating directly on NumPy ``layer['color']`` / ``layer['alpha']``."""
     from kukkiri.patch import ALPHA_MIN, PatchWriter
@@ -251,9 +278,10 @@ def _make_tpu_patch_writer(path: Path, width: int, height: int, fps: float, meta
             if layer:
                 a = np.asarray(layer["alpha"], dtype=np.float32)  # (1, H, W)
                 c = np.asarray(layer["color"], dtype=np.float32)  # (3, H, W)
-                bgra = np.concatenate([c / np.maximum(a, ALPHA_MIN), a * 255.0], axis=0)
-                bgra = np.clip(np.round(bgra), 0.0, 255.0)
-                bgra = np.where(a >= ALPHA_MIN, bgra, 0.0).astype(np.uint8)
+                valid = a >= ALPHA_MIN
+                color = _edge_padded_np(np.where(valid, c / np.maximum(a, ALPHA_MIN), 0.0), valid, layer.get("rects"))
+                bgra = np.concatenate([color, a * 255.0 * valid], axis=0)
+                bgra = np.clip(np.round(bgra), 0.0, 255.0).astype(np.uint8)
                 bgra = np.ascontiguousarray(bgra.transpose(1, 2, 0))
                 data = bgra.data
             try:
@@ -489,6 +517,8 @@ def _blend_frame_np(
             if not layer:
                 layer["color"] = np.zeros((3, *frame_hw), dtype=np.float32)
                 layer["alpha"] = np.zeros((1, *frame_hw), dtype=np.float32)
+                layer["rects"] = []
+            layer.setdefault("rects", []).append((x0, y0, x1, y1))
             m_chw = m.transpose(2, 0, 1)
             c_chw = crop.transpose(2, 0, 1)
             layer["color"][:, y0:y1, x0:x1] = layer["color"][:, y0:y1, x0:x1] * (1.0 - m_chw) + c_chw * m_chw
@@ -1026,6 +1056,7 @@ def _restore_once(
             {
                 "kukkiri": f"{__version__}-tpu",
                 "model": f"kiyo-{version}",
+                "detector": detector_name(version),
                 "source": identity(active_src),
                 "fps": fps,
                 "stride": stride,

@@ -146,13 +146,24 @@ def test_looks_mosaic_np_matches_reference_without_torch():
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
 def test_tpu_patch_writer_zero_torch(tmp_path: Path):
-    from tpu.pipeline import _make_tpu_patch_writer
+    from tpu.pipeline import _edge_padded_np, _make_tpu_patch_writer
+
+    # Verify 8px edge padding fills halo pixels outside the valid mask with foreground color
+    valid = np.zeros((1, 64, 64), dtype=bool)
+    valid[0, 24:40, 24:40] = True
+    color = np.zeros((3, 64, 64), dtype=np.float32)
+    color[:, 24:40, 24:40] = np.array([100.0, 150.0, 200.0], dtype=np.float32)[:, None, None]
+    padded = _edge_padded_np(color, valid, [(24, 24, 40, 40)])
+    np.testing.assert_allclose(padded[:, 20, 32], [100.0, 150.0, 200.0], atol=1e-4)
+    np.testing.assert_allclose(padded[:, 16, 32], [100.0, 150.0, 200.0], atol=1e-4)
+    np.testing.assert_allclose(padded[:, 10, 32], [0.0, 0.0, 0.0], atol=1e-4)
 
     patch_file = tmp_path / "out.patch.mkv"
-    pw = _make_tpu_patch_writer(patch_file, 64, 64, 30.0, {"model": "kiyo-ltx-v1.1"})
+    pw = _make_tpu_patch_writer(patch_file, 64, 64, 30.0, {"model": "kiyo-ltx-v1.2"})
     layer = {
         "color": np.full((3, 64, 64), 128.0, dtype=np.float32),
         "alpha": np.full((1, 64, 64), 0.5, dtype=np.float32),
+        "rects": [(0, 0, 64, 64)],
     }
     pw.write(layer, 1)
     pw.write({}, 1)
