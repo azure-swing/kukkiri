@@ -11,3 +11,9 @@ bounded window of frames is ever held in memory, so a two-hour film needs no mor
    With kiyo-ltx, clips of the larger regions go to the fine-tuned LTX-2.5 model instead ([kiyo-ltx](kiyo-ltx.md)).
 4. **Blend.** The restored region is feathered back into the frame just past the detected area, and the video is
    encoded on the GPU.
+
+## What a restored video records
+
+The restored video's `comment` tag says what it was restored with: the kukkiri version, the model and its settings,
+and the files of a custom model by file name (never a folder, nothing about your computer). To remove it:
+`ffmpeg -i in.mp4 -c copy -metadata comment= out.mp4`.

@@ -1,6 +1,6 @@
 # Linux, AMD (ROCm): installed by install.sh, in file order. PyTorch for ROCm from AMD's index, with the device
-# packages for RX 7900 (gfx1100), RX 7800 / 7700 (gfx1101) and RX 9070 / 9060 (gfx1200, gfx1201), as the Windows AMD build
+# packages for the GPUs the Windows AMD build covers (packaging/windows/rocm-stack.ps1)
 --index-url https://pypi.org/simple
 --extra-index-url https://stable.repo.amd.com/rocm/whl-next/
-torch[device-gfx1100,device-gfx1101,device-gfx1200,device-gfx1201]==2.14.0+rocm10.2.0
-torchvision[device-gfx1100,device-gfx1101,device-gfx1200,device-gfx1201]==0.29.0+rocm10.2.0
+torch[device-gfx1100,device-gfx1101,device-gfx1102,device-gfx1103,device-gfx1150,device-gfx1151,device-gfx1152,device-gfx1153,device-gfx1200,device-gfx1201]==2.14.0+rocm10.2.0
+torchvision[device-gfx1100,device-gfx1101,device-gfx1102,device-gfx1103,device-gfx1150,device-gfx1151,device-gfx1152,device-gfx1153,device-gfx1200,device-gfx1201]==0.29.0+rocm10.2.0

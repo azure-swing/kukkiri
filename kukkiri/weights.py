@@ -26,6 +26,19 @@ RELEASES = {
         "detector-restore.json": ("restore/detector.json", 2326, "4b6536e9df401d62b49b0df81a803ad5e74ad29e7294ea3c83de2a156d0d85f4"),
         "detector-restore-b32-fp16.onnx": ("restore/export_b32_fp16/rfdetr-seg-medium.h16.onnx", 65103632, "a4dfc5adfce2a720d8da5bbcfb1d8c05f7ffdde8a2c119cad2fe05e492cdaa77"),
     }),
+    "ltx-v1.2": ("seg_medium", {
+        "detector.safetensors": ("detector.safetensors", 141176868, "43a37ca65c3d6a6d8cca9c2feb8e5621b908bb085a718208f790a62ccb821327"),
+        "detector.json": ("detector.json", 2326, "c9367acbefd8df6a6e526e4f84f920e1eb0a0f3c091436474533131bb85a4429"),
+        "restorer.safetensors": ("restorer.safetensors", 39085084, "c7480977eb35246682fe6256959f7afe79f6db1f17ae8f6c2c16488a5fc6f766"),
+        "transformer.safetensors": ("shared/ltx-2.5-22b-distilled/ltx-transformer.safetensors", 13364075432, "43e7d04bb8778f608971062a01217f75e638fe2b9f49505fbcd8e9f0986bfb09"),
+        "vae.safetensors": ("shared/ltx-2.5-22b-distilled/ltx-vae.safetensors", 1452269922, "685b06ee3d9b2039647698fc4ea33175112462fc374e2777312c907897dfce8d"),
+        "prompt.safetensors": ("shared/ltx-2.5-22b-distilled/ltx-prompt.safetensors", 8388704, "46f8652e075d12b501f6a21bda80e373dd956aa0f1ce897ca0c82ff7b21af511"),
+        "lora.safetensors": ("ltx-v1.2-lora.safetensors", 1308756368, "78a98c2f09f7069ada663d5105ec0a8a6b6896d002cf65026b3e723efa3c23b4"),
+        "detector-b32-fp16.onnx": ("export_b32_fp16/rfdetr-seg-medium.h16.onnx", 65103632, "a9371a3a7899cc22e6be127cb1fb7b61e7cc79e2eeb5523a3eb13afbd2c107e0"),
+        "detector-restore.safetensors": ("restore/detector.safetensors", 141176868, "97a73959ace88973a9eb4a1bf7aab931ef3c8ce9671b979597521dd4986f5340"),
+        "detector-restore.json": ("restore/detector.json", 2326, "4b6536e9df401d62b49b0df81a803ad5e74ad29e7294ea3c83de2a156d0d85f4"),
+        "detector-restore-b32-fp16.onnx": ("restore/export_b32_fp16/rfdetr-seg-medium.h16.onnx", 65103632, "a4dfc5adfce2a720d8da5bbcfb1d8c05f7ffdde8a2c119cad2fe05e492cdaa77"),
+    }),
     "ltx-v1.1": ("seg_medium", {
         "detector.safetensors": ("detector.safetensors", 141176868, "43a37ca65c3d6a6d8cca9c2feb8e5621b908bb085a718208f790a62ccb821327"),
         "detector.json": ("detector.json", 2326, "c9367acbefd8df6a6e526e4f84f920e1eb0a0f3c091436474533131bb85a4429"),
@@ -71,7 +84,64 @@ PUBLISHED = {
         "transformer.safetensors": "shared/ltx-2.5-22b-distilled/ltx-2.5-22b-distilled-transformer-int8.safetensors",
     },
 }
+PUBLISHED["ltx-v1.2"] = dict(PUBLISHED["ltx-v1.1"])
 SHARED = "shared"
+DETECTORS = "detectors"
+COMPONENTS = (SHARED, DETECTORS)
+RESTORE_DETECTORS: dict[str, dict[str, tuple[str, int, str]]] = {
+    "v2": {
+        "detector-restore.safetensors": ("detector.safetensors", 141176868, "7b312f555dbe758cd97dfb7ee2ca3dc13b3c4017aa3138509ab944eb5c3e2ee4"),
+        "detector-restore.json": ("detector.json", 2552, "8243d669afe2c1930f6f78347c1071aefe81cdf7c4196c229ffbfd3d991029a8"),
+        "detector-restore-b32-fp16.onnx": ("export_b32_fp16/rfdetr-seg-medium.h16.onnx", 65103632, "72aa2d0c42accca5a5fa16b1e2e4a237b1dccd654c139aec10af92628681b51a"),
+    },
+}
+OWN_DETECTOR = "v1"
+DETECTOR_NAMES = (OWN_DETECTOR, *RESTORE_DETECTORS)
+DEFAULT_DETECTOR = "v2"
+
+
+def is_component(local: str) -> bool:
+    return "/" in local and local.split("/", 1)[0] in COMPONENTS
+
+
+def use_restore_detector(version: str, name: str) -> None:
+    size, table = RELEASES[version]
+    table = {k: v for k, v in table.items() if not k.startswith("detector-restore")}
+    published = dict(PUBLISHED.get(version, {}))
+    folder = f"{DETECTORS}/detector-{name}"
+    for key, (file, n, sha) in RESTORE_DETECTORS[name].items():
+        table[key] = (f"{folder}/{file}", n, sha)
+        published[key] = f"{folder}/kiyo-detector-{name}-{Path(file).name}"
+    RELEASES[version], PUBLISHED[version] = (size, table), published
+
+
+_SHIPPED = {v: (RELEASES[v], dict(PUBLISHED.get(v, {}))) for v in RELEASES}
+_DETECTOR = [OWN_DETECTOR]
+
+
+def detector_key(name: str) -> str:
+    key = name.strip().lower().removeprefix("detector-")
+    if key not in DETECTOR_NAMES:
+        raise ValueError(f"unknown detector {name!r}: choose one of {', '.join(DETECTOR_NAMES)}")
+    return key
+
+
+def select_detector(name: str | None = None) -> str:
+    name = detector_key(name or os.environ.get("KUKKIRI_DETECTOR") or DEFAULT_DETECTOR)
+    for v, (release, published) in _SHIPPED.items():
+        RELEASES[v] = release
+        if published:
+            PUBLISHED[v] = dict(published)
+        else:
+            PUBLISHED.pop(v, None)
+        if name != OWN_DETECTOR and "detector-restore.safetensors" in release[1]:
+            use_restore_detector(v, name)
+    _DETECTOR[0] = name
+    return name
+
+
+def detector_name(version: str | None) -> str | None:
+    return _DETECTOR[0] if "detector-restore.safetensors" in RELEASES.get(version, ("", {}))[1] else None
 
 
 def _published(version: str, name: str) -> str:
@@ -80,15 +150,22 @@ def _published(version: str, name: str) -> str:
 
 def place(dest: Path, version: str, local: str) -> Path:
     d = Path(dest)
-    return (d.parent if local.startswith(f"{SHARED}/") and d.name == version else d) / local
+    return (d.parent if is_component(local) and d.name == version else d) / local
 
 
 def _donors(dest: Path, version: str, name: str) -> list[Path]:
-    other, _, file = PUBLISHED.get(version, {}).get(name, "").partition("/")
+    path = PUBLISHED.get(version, {}).get(name, "")
+    other, _, file = path.partition("/")
     if other not in RELEASES:
         return []
-    local = RELEASES[other][1][file.removeprefix(f"kiyo-{other}-")][0]
-    return list(dict.fromkeys(d / local for d in (Path(dest), Path(dest).parent / other, default_dir(other))))
+    locals_ = {other: RELEASES[other][1][file.removeprefix(f"kiyo-{other}-")][0],
+               **{v: RELEASES[v][1][name][0] for v, table in PUBLISHED.items() if v != version and table.get(name) == path}}
+    return list(dict.fromkeys(d / local for v, local in locals_.items()
+                              for d in (Path(dest), Path(dest).parent / v, default_dir(v))))
+
+
+def _needed(dest: Path | None, version: str, name: str) -> bool:
+    return dest is None or not name.startswith("detector-restore") or own_restore_detector(dest, version) is None
 
 
 def version_of(model: str | None) -> str:
@@ -104,7 +181,7 @@ def pending_bytes(version: str = VERSION, dest: Path | None = None) -> int:
         return any(p.is_file() and p.stat().st_size == size for p in found)
 
     return sum(size for name, (local, size, _) in RELEASES[version][1].items()
-               if dest is None or not there(name, local, size)
+               if dest is None or not there(name, local, size) and _needed(dest, version, name)
                if NEEDS_ONNX or not local.endswith(".onnx"))
 
 
@@ -140,6 +217,10 @@ def onnx_name(version: str = VERSION) -> str:
 
 
 NEEDS_ONNX = sys.platform != "darwin"
+try:
+    select_detector()
+except ValueError:
+    select_detector(DEFAULT_DETECTOR)
 ONNX = onnx_name()
 FILES = files()
 
@@ -199,7 +280,7 @@ def _adopt(target: Path, sources: list[Path], size: int, sha: str, log, copy: bo
 def _onnx_fits(dest: Path, version: str, local: str) -> bool:
     det = (Path(local).parent.parent / "detector.safetensors").as_posix()
     want = next(sha for d, _, sha in RELEASES[version][1].values() if d == det)
-    path = Path(dest) / det
+    path = place(dest, version, det)
     if not path.is_file() or _sha256(path) != want:
         return False
     _drop_stale_derived(path.parent)
@@ -209,10 +290,11 @@ def _onnx_fits(dest: Path, version: str, local: str) -> bool:
 def _stamp_release_onnx(dest: Path, version: str) -> None:
     table = RELEASES[version][1].values()
     for local, _, sha in table:
-        onnx, det = Path(dest) / local, Path(dest) / Path(local).parent.parent / "detector.safetensors"
+        det_local = (Path(local).parent.parent / "detector.safetensors").as_posix()
+        onnx, det = place(dest, version, local), place(dest, version, det_local)
         if not local.endswith(".onnx") or not onnx.is_file() or not det.is_file() or (det.parent / STAMP).is_file():
             continue
-        want = next(h for d, _, h in table if Path(dest) / d == det)
+        want = next(h for d, _, h in table if d == det_local)
         if _sha256(onnx) == sha and _sha256(det) == want:
             (det.parent / STAMP).write_text(want + "\n")
 
@@ -242,8 +324,8 @@ def adopt(dest: Path, version: str = VERSION, log=print, roots=None) -> list[str
 
 def verify(dest: Path, version: str = VERSION) -> list[str]:
     bad = []
-    for name, (local, size, sha) in files(version).items():
-        if local.endswith(".onnx") and not NEEDS_ONNX:
+    for key, (name, (local, size, sha)) in zip(RELEASES[version][1], files(version).items()):
+        if local.endswith(".onnx") and not NEEDS_ONNX or not _needed(dest, version, key):
             continue
         p = place(dest, version, local)
         if not p.is_file() or p.stat().st_size != size or _sha256(p) != sha:
@@ -305,7 +387,9 @@ def download(dest: Path, base_url: str | None = None, log=print, version: str = 
     if not base:
         raise RuntimeError("no download location; pass it with --base-url")
     dest = Path(dest)
-    for d in (dest, dest / RESTORE_DIR):
+    row = RELEASES[version][1].get("detector-restore.safetensors")
+    restore = [place(dest, version, row[0]).parent] if row and own_restore_detector(dest, version) is None else []
+    for d in dict.fromkeys((dest, *([dest / RESTORE_DIR] if not row else []), *restore)):
         if (d / "detector.pth").is_file() and not (d / STAMP).is_file():
             raise RuntimeError(f"{d} holds your own trained detector (detector.pth): kukkiri does not download into it. "
                                "Pick an empty Weights folder for the published model, or add the missing files yourself")
@@ -319,9 +403,10 @@ def download(dest: Path, base_url: str | None = None, log=print, version: str = 
     todo = verify(dest, version) if repair else [n for n, (local, _, _) in table.items()
                                                  if not place(dest, version, local).is_file()
                                                  and (NEEDS_ONNX or not local.endswith(".onnx"))]
+    todo = [n for n in todo if _needed(dest, version, keys[n])]
     if sys.platform == "win32" and not repair:
         for local in (table[n][0] for n in todo if table[n][0].endswith(".onnx")):
-            det = dest / Path(local).parent.parent / "detector.safetensors"
+            det = place(dest, version, (Path(local).parent.parent / "detector.safetensors").as_posix())
             if det.is_file() and not _onnx_fits(dest, version, local):
                 raise _no_onnx(det, version, dest)
     if todo:
@@ -329,7 +414,7 @@ def download(dest: Path, base_url: str | None = None, log=print, version: str = 
     for name in todo:
         local, size, sha = table[name]
         if local.endswith(".onnx") and not _onnx_fits(dest, version, local):
-            det = dest / Path(local).parent.parent / "detector.safetensors"
+            det = place(dest, version, (Path(local).parent.parent / "detector.safetensors").as_posix())
             if sys.platform != "win32":
                 log(f"{name}: not taken, {det} is not kiyo-{version}'s detector (its own ONNX is made instead)")
                 continue
@@ -377,8 +462,12 @@ def missing(weights_dir: Path, version: str = VERSION) -> list[str]:
         out.append("detector")
     elif not ((d / "detector.pth").is_file() or release):
         out.append("detector")
-    if release and any(not (d / local).is_file() for local, _, _ in RELEASES.get(version, ("", {}))[1].values()
-                       if local.startswith(f"{RESTORE_DIR}/") and (NEEDS_ONNX or not local.endswith(".onnx"))):
+    own = own_restore_detector(d, version)
+    if own is not None and not _loadable(own) and "detector" not in out:
+        out.append("detector")
+    if release and own is None and any(
+            not place(d, version, local).is_file() for local, _, _ in RELEASES.get(version, ("", {}))[1].values()
+            if local.startswith((f"{RESTORE_DIR}/", f"{DETECTORS}/")) and (NEEDS_ONNX or not local.endswith(".onnx"))):
         out += [] if "detector" in out else ["detector"]
     if not ((d / "primary.pth").is_file() or (d / "restorer.safetensors").is_file()):
         out.append("restorer")
@@ -425,9 +514,40 @@ def detector_checkpoint(weights_dir: Path) -> Path:
 RESTORE_DIR = "restore"
 
 
-def restore_detector_dir(weights_dir: Path) -> Path:
+def own_restore_detector(weights_dir: Path, version: str | None) -> Path | None:
+    if version and _DETECTOR[0] == OWN_DETECTOR and "detector-restore.safetensors" in RELEASES.get(version, ("", {}))[1]:
+        return None
     r = Path(weights_dir) / RESTORE_DIR
-    return r if (r / "detector.safetensors").is_file() or (r / "detector.pth").is_file() else Path(weights_dir)
+    if (r / "detector.pth").is_file() and not (r / STAMP).is_file():
+        return r
+    shipped = _SHIPPED.get(version, (("", {}), {}))[0][1].get("detector-restore.safetensors")
+    src = r / "detector.safetensors"
+    if not src.is_file() or not shipped:
+        return None
+    stamp = r / STAMP
+    if stamp.is_file():
+        return r if stamp.read_text().strip() != shipped[2] else None
+    if _sha256(src) != shipped[2]:
+        return r
+    stamp.write_text(shipped[2] + "\n")
+    return None
+
+
+def _loadable(d: Path) -> bool:
+    return (d / "detector.pth").is_file() or (d / "detector.safetensors").is_file() and (d / "detector.json").is_file()
+
+
+def restore_detector_dir(weights_dir: Path, version: str | None = None) -> Path:
+    d = Path(weights_dir)
+    own = own_restore_detector(d, version)
+    if own is not None:
+        return own
+    row = RELEASES.get(version, ("", {}))[1].get("detector-restore.safetensors") if version else None
+    r = place(d, version, row[0]).parent if row else d / RESTORE_DIR
+    if (r / "detector.safetensors").is_file() or (r / "detector.pth").is_file():
+        return r
+    release = (d / "detector.safetensors").is_file() and not (d / "detector.pth").is_file() or (d / STAMP).is_file()
+    return r if release and row else d
 
 
 def vr_dir(weights_dir: Path) -> Path:
@@ -474,6 +594,25 @@ def fetch_lora(weights_dir: Path, version: str, log=print) -> Path:
 
 def has_adapter(version: str | None) -> bool:
     return "lora.safetensors" in RELEASES.get(version, ("", {}))[1]
+
+
+def takes_lora(version: str | None) -> bool:
+    return has_adapter(version)
+
+
+_DIGESTS: dict = {}
+
+
+def file_digest(path: str | Path) -> str:
+    st = Path(path).stat()
+    key = (str(path), st.st_size, st.st_mtime_ns)
+    if key not in _DIGESTS:
+        _DIGESTS[key] = _sha256(Path(path))
+    return _DIGESTS[key]
+
+
+def file_id(path: str | Path) -> str:
+    return file_digest(path)[:8]
 
 
 def adapter_extra(version: str | None, strength: float) -> float:

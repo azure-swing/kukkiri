@@ -12,6 +12,7 @@ import torch
 
 from kukkiri.errors import FFmpegError
 from kukkiri.tools import tool
+from kukkiri.video_io import VBR_PEAK
 
 logger = logging.getLogger(__name__)
 
@@ -23,7 +24,6 @@ _NVC_LOCK = (
 GPU_READABLE_CONTAINERS = {"mp4", "mov"}
 GPU_READABLE_PIX_FMTS = {"h264": {"yuv420p", "yuvj420p"}, "hevc": {"yuv420p", "yuvj420p", "yuv420p10le"}}
 MUXABLE_AUDIO = {"aac", "mp3", "ac3", "eac3"}
-VBR_PEAK = 1.25
 NVENC_H264 = ["-c:v", "h264_nvenc", "-preset", "p4", "-tune", "hq", "-rc", "constqp", "-qp", "16"]
 X264_H264 = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "14"]
 NVENC_HEVC = ["-c:v", "hevc_nvenc", "-preset", "p4", "-tune", "hq", "-rc", "constqp", "-qp", "18", "-tag:v", "hvc1"]

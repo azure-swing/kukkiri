@@ -1,3 +1,5 @@
+import pytest
+
 from kukkiri.remaster import RemasterConfig
 from kukkiri.split import _assign, _identity, job_dir
 
@@ -219,3 +221,205 @@ def test_parts_of_a_source_restored_1_frame_in_2_add_up_to_the_whole():
     full = [_part_out(repeats, a, b, len(range(a, b, stride)), stride) for a, b in bounds]
     assert sum(full) == sum(repeats)
     assert _part_out(repeats, 6, 14, 2, stride) == sum(repeats[3:5])
+
+
+def test_a_resumed_job_writes_the_same_live_set_again(tmp_path, monkeypatch):
+    import hashlib
+    import json
+    import shutil
+    import subprocess
+
+    import kukkiri.device as device
+    import kukkiri.split as split
+    import kukkiri.video_io_gpu as video_io_gpu
+    from kukkiri.mux import LiveMuxer
+
+    monkeypatch.setattr(device, "nvidia", lambda: True)
+    monkeypatch.setattr(device, "nv_video", lambda: True)
+    monkeypatch.setattr(video_io_gpu, "gpu_readable_source", lambda src, *a, **k: src)
+    ff = ["ffmpeg", "-y", "-loglevel", "error", "-nostdin"]
+    src, dst, cfg = tmp_path / "src.mp4", tmp_path / "o.mp4", RemasterConfig()
+    subprocess.run([*ff, "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=26", "-f", "lavfi", "-i",
+                    "sine=duration=26", "-c:v", "libx264", "-c:a", "aac", str(src)], check=True)
+    bounds, finished = [[0, 260], [260, 650]], tmp_path / "finished"
+    finished.mkdir()
+    for i, (a, b) in enumerate(bounds):
+        part = split.part_path(finished, i, "h264")
+        subprocess.run([*ff, "-i", str(src), "-vf", f"trim=start_frame={a}:end_frame={b},setpts=PTS-STARTPTS", "-an",
+                        "-c:v", "libx264", "-bf", "0", "-g", str(LiveMuxer.idr_period(25.0)), "-keyint_min", "100",
+                        "-sc_threshold", "0", "-f", "h264", str(part)], check=True)
+        (finished / f"part{i:03d}.json").write_text(json.dumps({
+            "output_bytes": part.stat().st_size, "frames": b - a, "width": 320, "height": 240, "frames_touched": 0,
+            "n_tracks": 0, "n_clips": 0, "source_bitrate": 0, "tracks": []}))
+    (finished / "job.json").write_text(json.dumps({
+        "identity": _identity(src, cfg, None, tmp_path), "readable": str(src), "parts": bounds, "repaired": False}))
+
+    def run() -> dict:
+        shutil.copytree(finished, job_dir(dst))
+        split.remaster_split(src, dst, tmp_path, config=cfg, gpus=[None], live_dir=tmp_path / "live")
+        return {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (tmp_path / "live").iterdir() if p.is_file()}
+
+    first = run()
+    assert run() == first and "init.mp4" in first
+    playlist = (tmp_path / "live" / "index.m3u8").read_text()
+    lengths = [float(line[8:-1]) for line in playlist.splitlines() if line.startswith("#EXTINF:")]
+    assert playlist.rstrip().endswith("#EXT-X-ENDLIST") and len(lengths) == len(first) - 2
+    assert [round(n, 1) for n in lengths] == [4, 4, 2.4, 4, 4, 4, 3.6]
+    assert "#EXT-X-TARGETDURATION:4\n" in playlist
+
+
+def test_a_writer_that_stops_is_named_and_the_parts_are_kept(tmp_path, monkeypatch):
+    import json
+    import subprocess
+
+    import kukkiri.device as device
+    import kukkiri.split as split
+    import kukkiri.video_io_gpu as video_io_gpu
+
+    monkeypatch.setattr(device, "nvidia", lambda: True)
+    monkeypatch.setattr(device, "nv_video", lambda: True)
+    monkeypatch.setattr(video_io_gpu, "gpu_readable_source", lambda src, *a, **k: src)
+    ff = ["ffmpeg", "-y", "-loglevel", "error", "-nostdin"]
+    src, dst, cfg = tmp_path / "src.avi", tmp_path / "o.mp4", RemasterConfig()
+    subprocess.run([*ff, "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=10", "-f", "lavfi", "-i",
+                    "sine=duration=10", "-c:v", "libx264", "-bf", "0", "-c:a", "wmav2", str(src)], check=True)
+    job = job_dir(dst)
+    job.mkdir()
+    part = split.part_path(job, 0, "h264")
+    subprocess.run([*ff, "-i", str(src), "-an", "-c:v", "libx264", "-bf", "0", "-f", "h264", str(part)], check=True)
+    (job / "part000.json").write_text(json.dumps({
+        "output_bytes": part.stat().st_size, "frames": 250, "width": 320, "height": 240, "frames_touched": 0,
+        "n_tracks": 0, "n_clips": 0, "source_bitrate": 0, "tracks": []}))
+    (job / "job.json").write_text(json.dumps({
+        "identity": _identity(src, cfg, None, tmp_path), "readable": str(src), "parts": [[0, 250]], "repaired": False}))
+    with pytest.raises(RuntimeError, match="mux failed.*wmav2.*parts are kept"):
+        split.remaster_split(src, dst, tmp_path, config=cfg, gpus=[None])
+    assert part.exists() and not list(tmp_path.glob("o.mp4.part"))
+
+
+@pytest.mark.parametrize("resume, now, kept", [("v2", "0.19.4", True), ("v2", "0.19.5", True), ("v1", "0.19.4", False)])
+def test_a_job_resumed_with_another_detector_starts_over(tmp_path, monkeypatch, resume, now, kept):
+    import json
+
+    import kukkiri
+    import kukkiri.device as device
+    import kukkiri.split as split
+    import kukkiri.video_io_gpu as video_io_gpu
+    from kukkiri import weights
+
+    class Decided(Exception):
+        pass
+
+    def stop(*a, **k):
+        raise Decided
+
+    monkeypatch.setattr(device, "nvidia", lambda: True)
+    monkeypatch.setattr(device, "nv_video", lambda: True)
+    monkeypatch.setattr(video_io_gpu, "gpu_readable_source", stop)
+    src, dst, cfg = tmp_path / "src.mp4", tmp_path / "o.mp4", RemasterConfig(version="v4")
+    src.write_bytes(b"x" * 10)
+    weights.select_detector("v2")
+    monkeypatch.setattr(kukkiri, "__version__", "0.19.4")
+    job = job_dir(dst)
+    job.mkdir()
+    part = split.part_path(job, 0, "h264")
+    part.write_bytes(b"restored with v2")
+    (job / "job.json").write_text(json.dumps({"identity": _identity(src, cfg, None, tmp_path), "parts": [[0, 5], [5, 10]],
+                                              "readable": str(job / "gone.mp4"), "repaired": False}))
+    weights.select_detector(resume)
+    monkeypatch.setattr(kukkiri, "__version__", now)
+    with pytest.raises(Decided):
+        split.remaster_split(src, dst, tmp_path, config=cfg, gpus=[None])
+    assert part.exists() == kept
+
+
+def _passes(monkeypatch, staged: bool, minutes: float, less_disk: bool = False):
+    from types import SimpleNamespace
+
+    from kukkiri import cli, device, remaster, video_io
+
+    monkeypatch.delenv("KUKKIRI_SPLIT", raising=False)
+    if less_disk:
+        monkeypatch.setenv("KUKKIRI_SPLIT", "1")
+    monkeypatch.setattr(device, "nv_video", lambda: True)
+    monkeypatch.setattr(remaster, "_ltx_staged", lambda big=False: staged)
+    monkeypatch.setattr(remaster, "_above_1080p", lambda info, cfg: False)
+    monkeypatch.setattr(video_io, "probe", lambda p: {"duration": minutes * 60})
+    return cli, SimpleNamespace(gpus=None, gpu=None, restart=False)
+
+
+@pytest.mark.parametrize("staged, minutes, less_disk, parts", [(True, 45, False, False), (True, 44, True, False),
+                                                              (True, 45, True, True), (False, 14, False, False),
+                                                              (False, 15, False, True)])
+def test_long_videos_restore_in_parts(tmp_path, monkeypatch, staged, minutes, less_disk, parts):
+    from kukkiri.remaster import RemasterConfig
+
+    cli, args = _passes(monkeypatch, staged, minutes, less_disk)
+    got = cli._split_gpus(args, tmp_path / "in.mp4", tmp_path / "out.mp4", RemasterConfig(ltx=True))
+    assert got == ([None] if parts else None)
+
+
+def test_full_frame_in_passes_is_not_split(tmp_path, monkeypatch):
+    from kukkiri.remaster import RemasterConfig
+
+    cli, args = _passes(monkeypatch, True, 120, less_disk=True)
+    cfg = RemasterConfig(ltx=True, full_frame=True)
+    assert cli._split_gpus(args, tmp_path / "in.mp4", tmp_path / "out.mp4", cfg) is None
+
+
+def test_a_part_in_passes_reports_every_pass(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    from kukkiri import health, remaster, split
+
+    sent = []
+    monkeypatch.setattr(split, "_exit_with_parent", lambda: None)
+    monkeypatch.setattr(split, "_release_between_parts", lambda: None)
+    monkeypatch.setattr(health, "write_json", sent.append)
+    event = remaster.ProgressEvent
+
+    def restore(src, out, weights, *, progress, **_):
+        for ev in (event(0, "preparing"), event(15, "detect", 1000, 1000), event(50, "ltx", 3, 6), event(85, "preparing"),
+                   event(92.5, "remaster", 500, 1000)):
+            progress(ev)
+        out.write_bytes(b"x")
+        return SimpleNamespace(frames=1000, to_dict=lambda: {})
+
+    monkeypatch.setattr(remaster, "_remaster_once", restore)
+    cfg = json.loads(json.dumps(remaster.asdict(remaster.RemasterConfig(ltx=True))))
+    meta = {"identity": {"config": cfg, "threshold": None}, "parts": [[0, 1000]], "stride": 1, "fps": 30.0,
+            "readable": "in.mp4", "cap_source": "in.mp4"}
+    (tmp_path / "job.json").write_text(json.dumps(meta))
+    split.run_parts(tmp_path, [0], tmp_path)
+    assert [(m["done"], m.get("early", False)) for m in sent if "done" in m] == [(150, True), (500, True), (925, False)]
+
+
+@pytest.mark.parametrize("was, now, same", [
+    ("0.19.4", "0.19.4", True), ("0.19.4", "0.19.5", True), ("0.19.2", "0.20.0", True),
+    ("0.19.1", "0.19.5", False), ("0.19.5", "0.19.4", False),
+    ("0.0.0.dev0", "0.0.0.dev0", True), ("0.19.4.dev3", "0.19.5", False)])
+def test_an_update_keeps_the_finished_parts(tmp_path, monkeypatch, was, now, same):
+    import kukkiri
+    import kukkiri.split as split
+
+    monkeypatch.setattr(split, "OLDEST_PARTS_VERSION", "0.19.2")
+    src = tmp_path / "src.mp4"
+    src.write_bytes(b"x")
+    monkeypatch.setattr(kukkiri, "__version__", was)
+    saved = _identity(src, RemasterConfig(), None, tmp_path)
+    monkeypatch.setattr(kukkiri, "__version__", now)
+    assert split._same_job(saved, _identity(src, RemasterConfig(), None, tmp_path)) is same
+    assert not split._same_job(saved, _identity(src, RemasterConfig(codec="hevc"), None, tmp_path))
+    old = {**saved, "config": {k: v for k, v in saved["config"].items() if k != "codec"}}
+    assert not split._same_job(old, _identity(src, RemasterConfig(), None, tmp_path))
+
+
+def test_a_job_with_other_ltx_weights_starts_over(tmp_path, monkeypatch):
+    src = tmp_path / "src.mp4"
+    src.write_bytes(b"x")
+    monkeypatch.delenv("KUKKIRI_LTX_NVFP4", raising=False)
+    plain = _identity(src, RemasterConfig(), None, tmp_path)
+    assert "nvfp4" not in plain
+    monkeypatch.setenv("KUKKIRI_LTX_NVFP4", "1")
+    assert plain != _identity(src, RemasterConfig(), None, tmp_path)

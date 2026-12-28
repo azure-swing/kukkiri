@@ -72,10 +72,10 @@ def check_disk(work: Path, n_clips: int, clip_bytes: float = CLIP_BYTES) -> None
     if free < need:
         raise NotEnoughDisk(f"kiyo-ltx in passes needs about {need / 2**30:.0f} GB free for temporary files on the drive "
                             f"of {work} ({free / 2**30:.0f} GB free). Free some space, restore a shorter section, "
-                            "or point the temporary folder (TEMP) at a drive with more room.")
+                            "or set KUKKIRI_TEMP to a folder on a drive with more room.")
 
 
-def ltx_pass(events: list, frames, ltx, min_size: float, work: Path, progress=None) -> dict:
+def ltx_pass(events: list, frames, ltx, min_size: float, work: Path, progress=None, release_early: bool = False) -> dict:
     from kukkiri.geometry import SEAM, build_fixed_canvas_gpu, keep_lead, lead_canvas
 
     jobs = sorted(((sp[0], sp[-1], tr, sp) for kind, job in events if kind == "job"
@@ -92,6 +92,12 @@ def ltx_pass(events: list, frames, ltx, min_size: float, work: Path, progress=No
         sizes.append(future.result())
         check_disk(work, len(jobs) - len(sizes), 1.2 * sum(sizes) / len(sizes))
 
+    def release(nxt: int) -> None:
+        low = min(jobs[nxt][0], head) if nxt < len(jobs) else head
+        for i in range(released[0], low):
+            frames.release(i)
+        released[0] = max(released[0], low)
+
     def run_ready(final: bool):
         nonlocal k
         while k < len(jobs) and (final or jobs[k][1] < head):
@@ -101,6 +107,8 @@ def ltx_pass(events: list, frames, ltx, min_size: float, work: Path, progress=No
             prev = leads.pop((tr.track_id, sp[0]), None)
             fish = bool(getattr(tr, "fisheye", None))
             lead = lead_canvas(prev, cc, frames, ltx.canvas) if prev and not fish else None
+            if release_early:
+                release(k + 1)
             restored = ltx.restore_canvas(cc.crops, lead)
             if not fish and (tr.track_id, sp[-1] - SEAM + 1) in starts:
                 leads[(tr.track_id, sp[-1] - SEAM + 1)] = keep_lead(cc, restored)
@@ -112,10 +120,7 @@ def ltx_pass(events: list, frames, ltx, min_size: float, work: Path, progress=No
             done_frames[0] += len(sp)
             if progress:
                 progress(k, len(jobs), done_frames[0], clip_frames)
-        low = min(jobs[k][0], head) if k < len(jobs) else head
-        for i in range(released[0], low):
-            frames.release(i)
-        released[0] = max(released[0], low)
+        release(k)
 
     released = [0]
     try:

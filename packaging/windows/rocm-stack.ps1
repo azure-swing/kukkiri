@@ -2,12 +2,14 @@
 # next to the generated script). Everything else in the AMD build is build.ps1's, so shared steps are edited once.
 # 2. the GPU stack and kukkiri: PyTorch for ROCm from AMD's index (no TensorRT, PyNvVideoCodec or NVML: video goes
 # through ffmpeg, kukkiri.video_io_sw), every package pinned by constraints-rocm.txt (the AMD runtime fingerprint).
-# Device packages for RX 7900 (gfx1100), RX 7800 / 7700 (gfx1101) and RX 9070 / 9060 (gfx1200, gfx1201). Wheels are
-# fetched with the regular Python on the PATH (same 3.12).
+# Device packages for RX 7900 (gfx1100), RX 7800 / 7700 (gfx1101), RX 7600 (gfx1102),
+# RX 9070 / 9060 (gfx1200, gfx1201) and the Radeon graphics of Ryzen processors: 780M / 760M (gfx1103), 890M / 880M
+# (gfx1150), 8060S / 8050S (gfx1151) and 860M / 840M and smaller (gfx1152, gfx1153). Not RX 6000 (gfx103x): AMD does
+# not list it for PyTorch on Windows. Wheels are fetched with the regular Python on the PATH (same 3.12).
 $wh = Join-Path $Out "wheels"
 $idx = @("--index-url", "https://pypi.org/simple", "--extra-index-url", "https://stable.repo.amd.com/rocm/whl-next/")
-$pins = @("torch[device-gfx1100,device-gfx1101,device-gfx1200,device-gfx1201]==2.14.0+rocm10.2.0",
-          "torchvision[device-gfx1100,device-gfx1101,device-gfx1200,device-gfx1201]==0.29.0+rocm10.2.0", "numpy==2.3.5",
+$pins = @("torch[device-gfx1100,device-gfx1101,device-gfx1102,device-gfx1103,device-gfx1150,device-gfx1151,device-gfx1152,device-gfx1153,device-gfx1200,device-gfx1201]==2.14.0+rocm10.2.0",
+          "torchvision[device-gfx1100,device-gfx1101,device-gfx1102,device-gfx1103,device-gfx1150,device-gfx1151,device-gfx1152,device-gfx1153,device-gfx1200,device-gfx1201]==0.29.0+rocm10.2.0", "numpy==2.3.5",
           "opencv-python-headless==5.0.0.93", "rfdetr==1.10.1", "safetensors==0.8.0", "PySide6-Essentials==6.11.2",
           # kiyo-ltx: what Lightricks' LTX packages import
           "transformers==5.17.0", "accelerate==1.15.0", "einops==0.8.2", "scipy==1.18.1", "colour-science==0.4.7",

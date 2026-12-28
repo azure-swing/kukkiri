@@ -12,7 +12,7 @@
   #define StackSize "3 GB"
 #else
   #define Stack "Python and PyTorch"
-  #define StackSize "2 GB"
+  #define StackSize "3 GB"
 #endif
 #ifndef Compression
   #define Compression "lzma2/max"

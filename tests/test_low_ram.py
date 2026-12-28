@@ -8,7 +8,7 @@ torch = pytest.importorskip("torch")
 from kukkiri import cli, remaster
 
 
-@pytest.mark.parametrize("gpu, ram, staged", [(22.5, 15.9, True), (22.5, 32, False), (48, 15.9, False), (12, 64, True), (22.5, None, False)])
+@pytest.mark.parametrize("gpu, ram, staged", [(22.5, 15.9, True), (22.5, 32, False), (48, 15.9, False), (11, 64, True), (12, 64, False), (22.5, None, False)])
 def test_staged_when_ram_is_short(monkeypatch, gpu, ram, staged):
     monkeypatch.delenv("KUKKIRI_LTX_STAGED", raising=False)
     monkeypatch.setenv("KUKKIRI_FRAME_BUDGET_GB", "1")

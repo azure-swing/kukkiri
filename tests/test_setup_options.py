@@ -34,7 +34,7 @@ def test_add_mosaic_runs_the_restore_checks(monkeypatch):
 def test_live_is_handed_to_the_restore_as_its_live_folder(monkeypatch, tmp_path, capsys):
     a = _args(monkeypatch, ["restore", "in.mp4", "--live", str(tmp_path / "live")])
     assert a.live == str(tmp_path / "live") and "live" not in cli._options(a)
-    assert cli._live_problem(a) is None and cli._split_gpus(a, tmp_path / "in.mp4", tmp_path / "o.mp4", None) is None
+    assert cli._live_problem(a) is None
     seen = {}
 
     def remaster(src, dst, weights, **kw):
@@ -59,9 +59,7 @@ def test_live_is_handed_to_the_restore_as_its_live_folder(monkeypatch, tmp_path,
     assert "live_dir" not in seen
 
 
-def test_live_is_refused_where_no_live_stream_is_written(monkeypatch, tmp_path):
-    monkeypatch.setattr(cli, "_gpu_count", lambda: 2)
-    assert "--gpus" in cli._live_problem(_args(monkeypatch, ["restore", "in.mp4", "--live", "x", "--gpus", "0,1"]))
+def test_live_takes_one_video_into_a_folder(monkeypatch, tmp_path):
     assert "one video" in cli._live_problem(_args(monkeypatch, ["restore", "a.mp4", "b.mp4", "--live", "x"]))
     assert "one video" in cli._live_problem(_args(monkeypatch, ["restore", str(tmp_path), "--live", "x"]))
     (tmp_path / "f").write_text("")

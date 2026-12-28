@@ -39,6 +39,7 @@ def test_the_card_is_used_when_the_integrated_gpu_is_first(amd):
     ([IGPU, BIG, BIG], 1),
     ([{**CARD, "integrated": 1}, {**BIG, "integrated": 0}], 1),
     ([{**IGPU, "name": "AMD Radeon 780M Graphics"}, CARD], 1),
+    ([{**IGPU, "name": "AMD Radeon(TM) 8060S Graphics", "integrated": 0}, CARD], 1),
     ([{**IGPU, "integrated": 0}, {**CARD, "integrated": 0}], 1),
     ([CARD, IGPU], None),
     ([CARD, BIG], None),

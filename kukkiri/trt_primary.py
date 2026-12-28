@@ -1,6 +1,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import torch
@@ -88,6 +89,8 @@ class TrtPrimary:
             import tensorrt
             import torch_tensorrt
 
+            torch_tensorrt.logging.set_level(logging.ERROR)
+
             path = None
             if self.cache_dir is not None:
                 name = engine_names(tensorrt.__version__.split(".")[0], (self.B,))[BRANCHES.index(br)]
@@ -97,7 +100,6 @@ class TrtPrimary:
 
                 adopt_untagged(path, gpu_tag())
             if path is not None and path.exists():
-                import logging
                 import sys
 
                 quiet = [logging.getLogger(n) for n in ("torch.export", "torch._export", "torch_tensorrt")]

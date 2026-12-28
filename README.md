@@ -18,7 +18,7 @@ normally censored.
 ## Requirements
 
 - An NVIDIA GTX 16-series / RTX 20-series or newer GPU (compute capability 7.5+) and driver 580 or newer, an AMD
-  Radeon RX 7900 / 7800 / 7700 or RX 9070 / 9060 on Windows or Linux ([alpha](docs/windows.md#amd-gpus-alpha)),
+  Radeon RX 7900 / 7800 / 7700 or RX 9070 / 9060 on Windows or Linux (and the graphics of recent Ryzen processors on Windows) ([alpha](docs/windows.md#amd-gpus-alpha)),
   or an Apple Silicon Mac ([experimental](#mac-apple-silicon-experimental))
 - With pip: Python 3.10+ and `ffmpeg` on the `PATH` (the Windows app includes both)
 
@@ -62,7 +62,13 @@ pip install .
 kukkiri restore input.mp4
 ```
 
-- `restore` with kiyo-v4 and `add-mosaic` work; kiyo-ltx and VR need an NVIDIA GPU.
+- `restore` with kiyo-v4 and `add-mosaic` work; VR needs an NVIDIA GPU. kiyo-ltx is experimental here: very slow (about 1 frame a second) and refused on Macs with less than 36 GB of memory. To set it up, in the same environment:
+
+```
+pip install ".[ltx]"
+LTX=https://github.com/Lightricks/LTX-2/archive/f0f2f8607189c78a72420b2b63cb1975b5eca179.zip
+pip install --no-deps torchaudio==2.11.0 cloudpickle "ltx-core @ $LTX#subdirectory=packages/ltx-core" "ltx-pipelines @ $LTX#subdirectory=packages/ltx-pipelines"
+```
 - A 2-minute 720p film takes about 2 minutes on a high-end chip; smaller chips will be slower.
 - It uses about 3 GB of memory at 1080p and 9 GB at 4K; `--max-1080p` lowers that.
 
@@ -73,23 +79,23 @@ nodes (they run an installed kukkiri), plus a core-nodes workflow for the kiyo-l
 
 ## Models
 
-| | kiyo-v4 (default) | kiyo-ltx-v1.1 |
+| | kiyo-v4 (default) | kiyo-ltx-v1.2 |
 |---|---|---|
 | Best for | speed | the clearest detail on larger mosaics |
-| GPU memory | 6 GB or more (videos above 1080p are restored at 1080p below 8 GB) | 8 GB or more (slower below 32 GB) |
+| GPU memory | 6 GB or more (videos above 1080p are restored at 1080p below 8 GB) | 8 GB or more, 6 GB on RTX 30 and newer (slower below 32 GB) |
 | First-use download | about 450 MB | about 17 GB |
 | Speed on a high-end GPU | a 2-minute 720p film in about 20 seconds | a 10-second 1080p clip in about 45 seconds, including loading the model |
 
 Smaller GPUs are slower. The weights are downloaded on first use ([where they go](docs/weights.md)), and the first run
 on a machine takes a few extra minutes to prepare the GPU. kiyo-ltx sends small mosaics to kiyo and the larger ones to
 Lightricks' LTX-2.5 video model, fine-tuned to restore mosaics; its memory modes, system memory needs and licence are
-in [docs/kiyo-ltx.md](docs/kiyo-ltx.md). The previous `kiyo-ltx-v1` is still available.
+in [docs/kiyo-ltx.md](docs/kiyo-ltx.md). The earlier `kiyo-ltx-v1.1` and `kiyo-ltx-v1` are still available.
 
 ## Usage
 
 ```
 kukkiri restore input.mp4 -o restored.mp4
-kukkiri restore input.mp4 --model kiyo-ltx-v1.1
+kukkiri restore input.mp4 --model kiyo-ltx-v1.2
 kukkiri restore movies/ extra.mkv -o restored/                       # several files and folders, one after another
 kukkiri restore input.mp4 -o section.mp4 --start 37:45 --duration 30   # only part (mp4: from the keyframe before)
 ```
@@ -102,21 +108,22 @@ GPU decoder cannot read directly (AVI, WMV, MPEG-TS, ...) are converted to MP4 f
 Subtitles are kept. Image subtitles (e.g. Blu-ray) need an `.mkv` output: `-o restored.mkv`.
 
 The output can be played while it is written (`<name>.part`, renamed when done; in the app, **Watch** opens it in VLC,
-except with kiyo-ltx on GPUs under 15 GB, or under 20 GB for video above 1080p, which write the video only in their last pass). On an NVIDIA GPU, a video of 15
+except with kiyo-ltx on smaller GPUs, where it restores in passes and writes the video only in the last one; see [kiyo-ltx](docs/kiyo-ltx.md)). On an NVIDIA GPU, a video of 15
 minutes or more is restored in parts, kept in a `<output>.kukkiri-job` folder until it is done: if the restore is
 interrupted, run the same command again and it carries on from the last finished part. The folder needs up to about
-twice the output's size on the output's disk.
+twice the output's size on the output's disk. On those smaller GPUs kiyo-ltx needs temporary files: about 22 GB per hour of
+video (`KUKKIRI_SPLIT=1`: about half, in parts, slower). Temporary files go to the system's temporary folder, usually on C: on Windows; set the environment variable `KUKKIRI_TEMP` to a folder on another drive to put them there.
 
 | Option | |
 |---|---|
-| `--model` | `kiyo-v4` (default), `kiyo-ltx-v1.1`, `kiyo-ltx-v1` or `kiyo-v3` |
+| `--model` | `kiyo-v4` (default), `kiyo-ltx-v1.2`, `kiyo-ltx-v1.1`, `kiyo-ltx-v1` or `kiyo-v3`; or the folder of a [custom model](docs/weights.md#custom-models): a detector and / or a kiyo-ltx LoRA of your own (**+ Custom…** in the app's model list) |
 | `--sensitivity high` / `low` | `high` also finds faint or small mosaics (and may touch things that are not mosaics), `low` makes fewer false finds |
 | `--max-1080p` | restore sources above 1080p (4K) at 1080p: faster, smaller files |
 | `--ltx-strength 0.7` | kiyo-ltx: how strongly its restoration training applies (default 1.0; 0.7 to 1.2 recommended). Lower invents less detail but restores less firmly |
 | `--keep-fps` | kiyo-ltx: keep sources above 30 fps at their full rate (about twice as slow; by default 59.94 becomes 29.97) |
 | `--full-frame` | kiyo-ltx: redraw the whole picture, for mosaics that are not found otherwise (see Limitations) |
 | `--vr sbs` | side-by-side 180° VR video ([details](docs/vr.md)) |
-| `--patch` | also write a small patch file; `kukkiri apply` rebuilds the restored video from it and the original, no GPU needed (alpha, [details](docs/patches.md)) |
+| `--patch` | also write a small patch file; `kukkiri apply`, or the small kukkiri-apply program on Windows, rebuilds the restored video from it and the original, no GPU needed (alpha, [details](docs/patches.md)) |
 | `--codec hevc` | HEVC output: about a third smaller at the same quality (`h264`, the default, plays everywhere) |
 | `--quality smaller` / `higher` | Output size and quality: `same` (the default) is about the source's bitrate, `smaller` about 0.7x (a little softer), `higher` about 1.5x |
 | `--gpu 1` | restore on another NVIDIA GPU (numbered as `nvidia-smi` lists them) |
@@ -142,9 +149,9 @@ the detector misses for longer than a few frames stays uncensored, so check the 
 - Pixelated faces are recognised and left as they are; kukkiri never restores them.
 - Content another tool has already "decensored" into smooth shapes cannot be recovered; the input check declines it.
 - The restored detail is generated, not recovered.
-- `--full-frame` is slow and needs a high-VRAM GPU, so leave it off for ordinary censored video. It also redraws faces
-  and areas without a mosaic: do not use it to try to identify real people. A 5-second clip takes about 40 seconds on
-  a high-end GPU.
+- `--full-frame` is slow and needs a 16 GB GPU for 1080p, so leave it off for ordinary censored video. It also redraws
+  faces and areas without a mosaic: do not use it to try to identify real people. A 5-second clip takes about 40
+  seconds on a high-end GPU.
 
 How kukkiri works: [docs/how-it-works.md](docs/how-it-works.md).
 

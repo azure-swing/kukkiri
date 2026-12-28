@@ -5,6 +5,8 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
+from kukkiri.device import Device, pick
+
 Box = tuple[int, int, int, int]
 
 MARGIN_BLOCKS = 2
@@ -127,7 +129,9 @@ def _canvas_gpu(frames_idx: list[int], frames, size: int, rects: list[Box], s: f
     for i, (x0, y0, x1, y1) in zip(frames_idx, rects):
         (th, tw), (top, left) = _fit((x0, y0, x1, y1), s, size)
         f = frames[i]
-        f = f if isinstance(f, torch.Tensor) else torch.from_numpy(np.ascontiguousarray(f)).cuda()
+        if not isinstance(f, torch.Tensor):
+            f = torch.from_numpy(np.ascontiguousarray(f))
+            f = f.cuda() if pick() is Device.CUDA else f
         crop = f[y0:y1, x0:x1].permute(2, 0, 1)[None].float()
         if s < 1:
             crop = F.interpolate(crop, size=(th, tw), mode="area")
@@ -280,10 +284,8 @@ def looks_mosaic(frame, grid_mask: np.ndarray) -> bool:
 BLEND_GRID = 8
 
 
-def blend_mask(mask_full: np.ndarray | None, rect: Box, frame_hw: tuple[int, int]) -> np.ndarray:
+def blend_alpha(mask_full: np.ndarray, rect: Box, frame_hw: tuple[int, int]) -> np.ndarray:
     x0, y0, x1, y1 = rect
-    if mask_full is None:
-        return np.ones((y1 - y0, x1 - x0, 1), np.float32)
     b = mosaic_block(frame_hw[0])
     f = max(1, b // BLEND_GRID)
     h, w = y1 - y0, x1 - x0
@@ -291,9 +293,22 @@ def blend_mask(mask_full: np.ndarray | None, rect: Box, frame_hw: tuple[int, int
     if f > 1:
         m = cv2.resize(m, (max(1, -(-w // f)), max(1, -(-h // f))), interpolation=cv2.INTER_AREA)
     m = (m > (0.0 if f > 1 else 0.5)).astype(np.uint8)
+    alpha = np.zeros(m.shape, np.float32)
+    ys, xs = np.flatnonzero(m.any(1)), np.flatnonzero(m.any(0))
+    if not len(ys):
+        return alpha
     r = max(1, round(b / f))
-    m = cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1)))
-    alpha = np.clip(cv2.distanceTransform(m, cv2.DIST_L2, 5) / (b / f), 0.0, 1.0).astype(np.float32)
-    if f > 1:
-        alpha = cv2.resize(alpha, (w, h), interpolation=cv2.INTER_LINEAR)
+    ya, yb, xa, xb = max(0, ys[0] - r - 2), ys[-1] + r + 3, max(0, xs[0] - r - 2), xs[-1] + r + 3
+    m = cv2.dilate(np.ascontiguousarray(m[ya:yb, xa:xb]), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1)))
+    alpha[ya:yb, xa:xb] = np.clip(cv2.distanceTransform(m, cv2.DIST_L2, 5) / (b / f), 0.0, 1.0)
+    return alpha
+
+
+def blend_mask(mask_full: np.ndarray | None, rect: Box, frame_hw: tuple[int, int]) -> np.ndarray:
+    x0, y0, x1, y1 = rect
+    if mask_full is None:
+        return np.ones((y1 - y0, x1 - x0, 1), np.float32)
+    alpha = blend_alpha(mask_full, rect, frame_hw)
+    if alpha.shape != (y1 - y0, x1 - x0):
+        alpha = cv2.resize(alpha, (x1 - x0, y1 - y0), interpolation=cv2.INTER_LINEAR)
     return alpha[..., None]

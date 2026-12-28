@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
 import subprocess
 import tempfile
 from fractions import Fraction
@@ -11,9 +13,20 @@ from kukkiri.errors import Explained, FFmpegError
 from kukkiri.tools import tool
 
 FORMAT, VERSION = "kukkiri-patch", 1
+WRITER = 2
 PATCH_TAG = "KUKKIRI_PATCH"
 SUFFIX = ".patch.mkv"
-PATCH_CRF = 24
+PATCH_CRF, PATCH_CRF_SMALL, SMALL_SIDE = 24, 18, 720
+QUALITY_ENV = "KUKKIRI_PATCH_QUALITY"
+
+
+def patch_crf(width: int, height: int) -> int:
+    default = PATCH_CRF_SMALL if min(width, height) < SMALL_SIDE else PATCH_CRF
+    try:
+        crf = int(os.environ.get(QUALITY_ENV, ""))
+    except ValueError:
+        return default
+    return crf if 0 <= crf <= 51 else default
 MASK_CRF = 32
 MASK_SCALE = 2
 PRESET = "veryfast"
@@ -21,6 +34,7 @@ HASH_BYTES = 8 << 20
 HASH_SAMPLES, HASH_SAMPLE_BYTES = 16, 1 << 20
 ALPHA_MIN = 1 / 255
 GPU_READER, FFMPEG_READER = "gpu", "ffmpeg"
+TAG_MAX, FRAMES_MAX = 1 << 25, 10**8
 
 
 class PatchMismatch(Explained):
@@ -29,6 +43,10 @@ class PatchMismatch(Explained):
 
 def patch_path(dst: Path) -> Path:
     return Path(dst).with_name(Path(dst).stem + SUFFIX)
+
+
+def applied_path(patch: Path) -> Path:
+    return Path(patch).with_name(Path(patch).name.removesuffix(SUFFIX) + ".mp4")
 
 
 def identity(video: Path) -> dict:
@@ -104,21 +122,88 @@ def _ffmetadata(tags: dict[str, str]) -> str:
     return ";FFMETADATA1\n" + "".join(f"{k}={esc(v)}\n" for k, v in tags.items())
 
 
+NVDEC_MATRIX = {"smpte170m": "bt601", "bt470bg": "bt601", "fcc": "fcc", "smpte240m": "smpte240m", "bt2020nc": "bt2020",
+                "bt2020c": "bt2020"}
+
+
+def colour_tags(video: Path) -> list[str]:
+    proc = subprocess.run([tool("ffprobe"), "-v", "error", "-select_streams", "v:0", "-show_entries",
+                           "stream=color_space,color_primaries,color_transfer", "-of", "json", str(video)],
+                          capture_output=True, encoding="utf-8", errors="replace")
+    try:
+        st = json.loads(proc.stdout)["streams"][0]
+    except (ValueError, LookupError, TypeError):
+        return []
+    out = []
+    for key, opt in (("color_space", "-colorspace"), ("color_primaries", "-color_primaries"), ("color_transfer", "-color_trc")):
+        v = str(st.get(key) or "")
+        if re.fullmatch(r"[a-z0-9-]+", v) and v not in ("unknown", "reserved"):
+            out += [opt, v]
+    return out
+
+
+def nvdec_matrix(video: Path) -> str:
+    proc = subprocess.run([tool("ffprobe"), "-v", "error", "-select_streams", "v:0", "-show_entries",
+                           "stream=color_space,width,height", "-of", "json", str(video)],
+                          capture_output=True, encoding="utf-8", errors="replace")
+    try:
+        st = json.loads(proc.stdout)["streams"][0]
+        tag, w, h = st.get("color_space", "unknown"), int(st["width"]), int(st["height"])
+    except (ValueError, LookupError, TypeError):
+        import logging
+
+        logging.getLogger(__name__).warning(f"{Path(video).name}: colour matrix unknown, the patch assumes BT.601")
+        return "bt601"
+    if tag in NVDEC_MATRIX:
+        return NVDEC_MATRIX[tag]
+    if tag in ("unknown", "", "reserved", "unspecified"):
+        return "bt601" if w <= 720 and h <= 576 else "bt709"
+    return "bt709"
+
+
+EDGE_PAD = 8
+
+
+def _edge_padded(color, valid, rects=None):
+    import torch
+    import torch.nn.functional as F
+
+    h, w = valid.shape[1:]
+    if not rects:
+        rows, cols = valid[0].any(1), valid[0].any(0)
+        if not bool(rows.any()):
+            return color
+        ys, xs = torch.nonzero(rows)[:, 0], torch.nonzero(cols)[:, 0]
+        rects = [(int(xs[0]), int(ys[0]), int(xs[-1]) + 1, int(ys[-1]) + 1)]
+    out = color.clone()
+    for x0, y0, x1, y1 in rects:
+        y0, y1, x0, x1 = max(y0 - EDGE_PAD, 0), min(y1 + EDGE_PAD, h), max(x0 - EDGE_PAD, 0), min(x1 + EDGE_PAD, w)
+        c, m = out[:, y0:y1, x0:x1], valid[:, y0:y1, x0:x1].to(color.dtype)
+        for _ in range(EDGE_PAD):
+            num, den = F.avg_pool2d((c * m)[None], 3, 1, 1)[0], F.avg_pool2d(m[None], 3, 1, 1)[0]
+            grow = (den > 0) & (m == 0)
+            c = torch.where(grow, num / den.clamp_min(1e-6), c)
+            m = torch.maximum(m, grow.to(m.dtype))
+        out[:, y0:y1, x0:x1] = c
+    return out
+
+
 class PatchWriter:
 
-    def __init__(self, path: Path, width: int, height: int, fps: float, meta: dict, ffmpeg: str = "ffmpeg"):
-        from kukkiri.video_io import FROM_BGR
+    def __init__(self, path: Path, width: int, height: int, fps: float, meta: dict, ffmpeg: str = "ffmpeg",
+                 matrix: str = "bt601"):
+        from kukkiri.video_io import from_bgr
 
         self.path, self.hw, self.meta, self.ffmpeg = Path(path), (height, width), meta, ffmpeg
         self._part = self.path.with_name(self.path.name + ".part")
         self._coded = self.path.with_name(self.path.name + ".coded.part")
         small = f"{-(-width // MASK_SCALE)}:{-(-height // MASK_SCALE)}"
-        graph = (f"[0:v]split[c][a];[c]{FROM_BGR}[v];"
+        graph = (f"[0:v]split[c][a];[c]{from_bgr(matrix)}[v];"
                  f"[a]alphaextract,scale={small}:flags=area,format=gray[m]")
         x264 = ["libx264", "-preset", PRESET, "-bf", "0"]
         cmd = [ffmpeg, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "bgra", "-s", f"{width}x{height}", "-r",
                f"{fps:.6f}", "-i", "-", "-filter_complex", graph, "-map", "[v]", "-map", "[m]",
-               "-c:v:0", *x264, "-crf:v:0", str(PATCH_CRF), "-pix_fmt:v:0", "yuv420p",
+               "-c:v:0", *x264, "-crf:v:0", str(patch_crf(width, height)), "-pix_fmt:v:0", "yuv420p",
                "-c:v:1", *x264, "-crf:v:1", str(MASK_CRF), "-pix_fmt:v:1", "gray", "-color_range:v:1", "pc",
                "-f", "matroska", str(self._coded)]
         self._err = tempfile.TemporaryFile()
@@ -135,8 +220,10 @@ class PatchWriter:
             import torch
 
             a = layer["alpha"]
-            bgra = torch.cat([(layer["color"] / a.clamp_min(ALPHA_MIN)), a * 255.0]).round().clamp(0, 255)
-            bgra = (bgra * (a >= ALPHA_MIN)).to(torch.uint8).permute(1, 2, 0).contiguous()
+            valid = a >= ALPHA_MIN
+            color = _edge_padded(torch.where(valid, layer["color"] / a.clamp_min(ALPHA_MIN), 0.0), valid, layer.get("rects"))
+            bgra = torch.cat([color, a * 255.0 * valid]).round().clamp(0, 255)
+            bgra = bgra.to(torch.uint8).permute(1, 2, 0).contiguous()
             data = bgra.cpu().numpy().data
         try:
             for _ in range(times):
@@ -154,7 +241,8 @@ class PatchWriter:
         try:
             if self._p.wait() != 0:
                 raise FFmpegError(self._errors())
-            tag = json.dumps({"format": FORMAT, "version": VERSION, **self.meta, "frames": self.frames}, separators=(",", ":"))
+            tag = json.dumps({"format": FORMAT, "version": VERSION, **self.meta, "writer": WRITER, "frames": self.frames},
+                             separators=(",", ":"))
             meta.write_text(_ffmetadata({PATCH_TAG: tag}), encoding="utf-8")
             r = subprocess.run([self.ffmpeg, "-y", "-loglevel", "error", "-nostdin", "-i", str(self._coded), "-f", "ffmetadata",
                                 "-i", str(meta), "-map", "0", "-c", "copy", "-map_metadata", "1", "-f", "matroska",
@@ -185,12 +273,21 @@ def read_patch(patch: Path) -> tuple[dict, int]:
     try:
         j = json.loads(proc.stdout)
         tags = {k.upper(): v for k, v in j["format"].get("tags", {}).items()}
+        if len(tags[PATCH_TAG]) > TAG_MAX:
+            raise ValueError(TAG_MAX)
         meta = json.loads(tags[PATCH_TAG])
         if meta["format"] != FORMAT:
             raise KeyError(FORMAT)
         n = int(j["streams"][0]["nb_read_packets"])
         version = int(meta["version"])
+        int(meta.get("writer", 1))
         float(meta["fps"]), int(meta["frames"]), int(meta["source"]["size"]), str(meta["source"]["sha256"])
+        if version <= VERSION:
+            runs = [(int(k), int(r)) for k, r in meta.get("repeats") or []]
+            if min((min(run) for run in runs), default=0) < 0 or sum(k for k, _ in runs) > FRAMES_MAX:
+                raise ValueError(FRAMES_MAX)
+            if not 0 < int(meta.get("stride", 1)) <= FRAMES_MAX:
+                raise ValueError(FRAMES_MAX)
     except (ValueError, LookupError, TypeError):
         raise PatchMismatch(f"{Path(patch).name} is not a kukkiri patch file") from None
     if version > VERSION:
@@ -215,9 +312,8 @@ APPLY_QP = 16
 
 def apply(original: Path, patch: Path, dst: Path, ffmpeg: str = "ffmpeg", subtitles: Path | None = None,
           progress=None) -> int:
-    from kukkiri.mux import LiveMuxer
-    from kukkiri.video_io import frame_rate_mode, probe
-    from kukkiri.video_io_sw import encoder_args
+    from kukkiri.mux import LiveMuxer, output_comment
+    from kukkiri.video_io import encoder_args, frame_rate_mode, probe
 
     original, patch, dst = Path(original), Path(patch), Path(dst)
     meta, n_out = read_patch(patch)
@@ -230,15 +326,17 @@ def apply(original: Path, patch: Path, dst: Path, ffmpeg: str = "ffmpeg", subtit
              "The patch cannot be applied to it")
     dst.parent.mkdir(parents=True, exist_ok=True)
     mux = LiveMuxer(original, dst, fps, n_out / fps, ffmpeg=ffmpeg, sar=info.get("sar"), size=(w, h),
-                    rotation=info.get("rotation", 0), subtitles=subtitles)
+                    rotation=info.get("rotation", 0), subtitles=subtitles, comment=output_comment(meta))
     r = Fraction(fps).limit_denominator(1001)
     stamp = f"settb={r.denominator}/{r.numerator},setpts=N"
-    graph = (f"[0:v]{stamp}[o];[1:v:0]{stamp}[c];[1:v:1]scale={w}:{h}:flags=bilinear,format=gray,{stamp}[m];"
+    trim = "erosion," if int(meta.get("writer", 1)) < 2 else ""
+    graph = (f"[0:v]{stamp}[o];[1:v:0]{stamp}[c];[1:v:1]{trim}scale={w}:{h}:flags=bilinear,format=gray,{stamp}[m];"
              "[c][m]alphamerge[p];[o][p]overlay=format=yuv420:eof_action=pass:repeatlast=0[v]")
     rate = int(info.get("bit_rate") or 0)
     lay = [ffmpeg, "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{w}x{h}", "-r", f"{fps:.6f}",
            "-i", "-", "-i", str(patch), "-filter_complex", graph, "-map", "[v]", "-pix_fmt", "yuv420p",
-           *frame_rate_mode(ffmpeg, "passthrough"), *encoder_args("h264", APPLY_QP, rate or None), "-bf", "0", "-f", "h264", "-"]
+           *frame_rate_mode(ffmpeg, "passthrough"), *encoder_args("h264", APPLY_QP, rate or None), *colour_tags(original),
+           "-bf", "0", "-f", "h264", "-"]
     read = [ffmpeg, "-loglevel", "error", "-noautorotate", "-i", str(original), "-map", "0:v:0",
             *frame_rate_mode(ffmpeg, "passthrough"), "-pix_fmt", "yuv420p", "-f", "rawvideo", "-"]
     errs = [tempfile.TemporaryFile(), tempfile.TemporaryFile()]

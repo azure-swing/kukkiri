@@ -152,3 +152,16 @@ def test_the_environment_overrides(tmp_path, monkeypatch):
     w = _window(tmp_path, monkeypatch)
     _select(w, LTX)
     assert Path(w.weights.text()) == one and w._weights_dir() == one
+
+
+def test_the_app_starts_on_the_newest_kiyo_ltx_and_it_needs_only_its_adapter(tmp_path, monkeypatch):
+    new = "kiyo-ltx-v1.2"
+    assert gui._default_model(False, [(0, "GPU", 24.0)], 0) == gui.APP_DEFAULT_MODEL == new
+    assert gui._default_model(False, [], 0) == gui._default_model(True, [(0, "GPU", 24.0)], 0) == V4
+    _fill(tmp_path / "cache" / "kukkiri" / "weights" / "ltx-v1.1", "ltx-v1.1")
+    w = _window(tmp_path, monkeypatch)
+    _select(w, new)
+    assert gui.pending_bytes("ltx-v1.2", w._weights_dir()) == weights.RELEASES["ltx-v1.2"][1]["lora.safetensors"][1]
+    assert _nothing_to_download(w, LTX11)
+    w.close()
+    assert _window(tmp_path, monkeypatch, model=LTX11).model.currentData() == LTX11

@@ -73,10 +73,10 @@ will restore. A row can be changed until it starts.
 
 **Advanced…** shows more settings, which kukkiri remembers:
 
-- **Model:** which kiyo model restores. The app starts on `kiyo-ltx-v1.1` (the clearest detail; about 17 GB, downloaded
+- **Model:** which kiyo model restores. The app starts on `kiyo-ltx-v1.2` (the clearest detail; about 17 GB, downloaded
   the first time it is used) on an NVIDIA GPU with 8 GB or more, and on `kiyo-v4` otherwise or when VR video is turned
-  on. `kiyo-v4` is much faster and runs on any supported GPU; the previous `kiyo-ltx-v1` and an older one (`kiyo-v3`)
-  are still available.
+  on. `kiyo-v4` is much faster and runs on any supported GPU; the earlier `kiyo-ltx-v1.1` and `kiyo-ltx-v1` and an
+  older one (`kiyo-v3`) are still available.
 - **Weights folder:** where the models are kept, by default the `models` folder inside the install folder. Pick
   another folder to keep them elsewhere: each model gets its own subfolder in it (shown under the field). A folder
   that already has model files in it, from an older version or downloaded by hand, is used as it is for every model.
@@ -142,11 +142,11 @@ watermark in the top right corner and have no sound, ready to share. The restore
 
 **Watch** plays the video being restored while it is restored: it opens in VLC and keeps playing as the restore goes
 on (double-clicking the row does the same). The arrow next to it opens the video in another player (**Open with…**) or shows the file; without VLC installed, Watch asks which player to open it in. VLC keeps playing as the restore goes on; other players may stop at the end of what is written so far and need reopening. With kiyo-ltx on a
-GPU with less than 15 GB of memory (20 GB for videos above 1080p), the video is restored in three passes and only written in the last one, so Watch
-turns on near the end of each video there.
+smaller GPU, the video is restored in three passes and only written in the last one, so Watch turns on later there (which
+GPUs: [kiyo-ltx](kiyo-ltx.md)).
 
 **Stop** ends the video being restored and pauses the queue; its row says **Stopped** and the rest of the queue stays
-**Waiting**. Click **Start** to continue: a video of 15 minutes or more carries on from the parts it has finished
+**Waiting**. Click **Start** to continue: a video of 15 minutes or more (45 with kiyo-ltx on those smaller GPUs) carries on from the parts it has finished
 (kept in a `.kukkiri-job` folder next to its output), a shorter one starts again. **Remove** on a stopped row deletes
 those parts.
 
@@ -169,6 +169,21 @@ the [README](../README.md#usage) explains them.
 
 ![The command-line options](media/windows/command-line-help.png)
 
+## Portable mode
+
+To run kukkiri from an external drive, or on a PC where it should leave nothing behind, install it into a folder on that
+drive and create an empty folder named `data` inside the install folder (next to `kukkiri.ico`). From then on kukkiri
+keeps everything it writes in that folder: settings, logs, temporary files and its GPU caches. The models are in the
+install folder already. Move or copy the whole install folder to use it elsewhere.
+
+- Use a folder name in English letters (for example `E:\kukkiri`): kiyo-ltx runs slower from a folder with other
+  characters in its path.
+- A video of 15 minutes or more keeps its finished parts in a `.kukkiri-job` folder next to its output until it is done.
+- When an update is installed, kukkiri writes a few lines to its update log in the PC's user folder, and an update that
+  needs the full installer adds kukkiri to that PC's list of installed programs.
+- The PC it runs on needs an NVIDIA driver of version 580 or newer. Windows itself may still record that a program was
+  run, like it does for any program.
+
 ## Update
 
 When a new version is out, kukkiri offers it when you open it. Most updates are quick (a few MB) and keep your settings
@@ -185,10 +200,14 @@ five newest versions, and the newest of every minor version from 0.13 on). When 
 
 ## AMD GPUs (alpha)
 
-kukkiri runs on AMD Radeon RX 7900, RX 7800 / 7700 and RX 9070 / 9060 GPUs with its own installer,
-[kukkiri-setup-amd.exe](https://huggingface.co/treehog/kukkiri/resolve/main/windows/kukkiri-setup-amd.exe) (about 2 GB). It installs as **kukkiri (AMD)**, next to the NVIDIA version if you
+kukkiri runs on AMD Radeon RX 7900, RX 7800 / 7700 and RX 9070 / 9060 GPUs, and on the Radeon 8060S / 8050S of Ryzen AI
+Max processors, with its own installer,
+[kukkiri-setup-amd.exe](https://huggingface.co/treehog/kukkiri/resolve/main/windows/kukkiri-setup-amd.exe) (about 3 GB). It installs as **kukkiri (AMD)**, next to the NVIDIA version if you
 have both, and updates itself from the AMD downloads. It needs Windows 11 and AMD Adrenalin driver 26.11.2 or newer
 (Windows 10 is untested); nothing else needs installing.
+
+The RX 7600 and the Radeon graphics of other recent Ryzen processors (890M / 880M, 860M / 840M, 780M / 760M) are
+included but untested. Built-in graphics are much slower than a graphics card: use kiyo-v4 there. RX 6000 GPUs are not supported.
 
 Compared with an NVIDIA GPU:
 
@@ -198,7 +217,7 @@ Compared with an NVIDIA GPU:
   kukkiri from a Command Prompt after `set HIP_VISIBLE_DEVICES=1` (the GPU's number).
 - kiyo-ltx on a 16 GB card works with 32 GB of RAM and the page file left to Windows (system managed).
 
-Other AMD GPUs are untested. Please report how it runs, with the log, on
+Please report how an untested GPU runs, with the log, on
 [GitHub](https://github.com/treehog2/kukkiri/issues).
 
 ## Uninstall
@@ -225,7 +244,7 @@ wrong.
 - **The models do not download (no access to huggingface.co):** set a mirror before starting kukkiri, for example
   `setx HF_ENDPOINT https://hf-mirror.com` in a Command Prompt, then restart kukkiri. Or download the model's folder
   from [Hugging Face](https://huggingface.co/treehog/kukkiri/tree/main) by hand into one folder and pick it as
-  **Weights folder** in Advanced. `kiyo-ltx-v1.1` needs the files of `ltx-v1.1/`, `ltx-v1/` and
+  **Weights folder** in Advanced. `kiyo-ltx-v1.2` needs the files of `ltx-v1.2/`, `ltx-v1/` and
   `shared/ltx-2.5-22b-distilled/`.
 - **"ran out of system memory" with kiyo-ltx:** close other programs and let Windows manage the page file size
   (System Properties → Advanced → Performance Settings → Advanced → Virtual memory).
