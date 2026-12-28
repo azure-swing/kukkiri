@@ -242,6 +242,7 @@ def ensure_muxable_audio(src: Path, work_dir: Path, ffmpeg: str = "ffmpeg") -> P
     if not codecs or all(c in MP4_AUDIO for c in codecs):
         return src
     out = Path(work_dir) / "audio_aac.m4a"
+    out.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
         ffmpeg, "-y", "-nostdin", "-loglevel", "error",
         "-i", str(src),
@@ -783,6 +784,7 @@ def concat_video_parts(
     *,
     ffmpeg: str = "ffmpeg",
     subtitles: Path | None = None,
+    comment: str | None = None,
 ) -> None:
     """Losslessly concatenate multi-chip TPU video shards and re-mux original audio + subtitles."""
     with tempfile.TemporaryDirectory(prefix="kukkiri_concat_") as td:
@@ -805,20 +807,33 @@ def concat_video_parts(
             if sub_opts and not same_src:
                 sub_inputs = ["-i", str(subtitles)]
 
-        cmd = [
-            ffmpeg, "-y", "-nostdin", "-loglevel", "error",
-            "-f", "concat", "-safe", "0", "-i", str(lst),
-            "-i", str(src),
-            *sub_inputs,
-            "-map", "0:v:0", "-map", "1:a?",
-            "-c:v", "copy",
-            *audio_args,
-            *sub_opts,
-        ]
-        if is_mp4:
-            cmd += ["-movflags", "+faststart"]
-        cmd.append(str(dst))
-        proc = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
+        comment_args = ["-metadata", f"comment={comment}"] if comment else []
+        mp4_flags = ["-movflags", "+faststart"] if is_mp4 else []
+
+        def _run_mux(a_args: list[str], s_in: list[str], s_opt: list[str]) -> subprocess.CompletedProcess[str]:
+            cmd = [
+                ffmpeg, "-y", "-nostdin", "-loglevel", "error",
+                "-f", "concat", "-safe", "0", "-i", str(lst),
+                "-i", str(src),
+                *s_in,
+                "-map", "0:v:0", "-map", "1:a?",
+                "-c:v", "copy",
+                *a_args,
+                *s_opt,
+                *comment_args,
+                *mp4_flags,
+                str(dst),
+            ]
+            return subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
+
+        proc = _run_mux(audio_args, sub_inputs, sub_opts)
+        if proc.returncode != 0 and sub_opts:
+            logger.warning("TPU concat: could not keep subtitles (%s); retrying without subtitles", proc.stderr.strip()[-300:])
+            sub_inputs, sub_opts = [], []
+            proc = _run_mux(audio_args, [], [])
+        if proc.returncode != 0 and audio_args == ["-c:a", "copy"] and audio_codecs:
+            logger.warning("TPU concat: audio stream-copy failed (%s); retrying with AAC re-encode", proc.stderr.strip()[-300:])
+            proc = _run_mux(["-c:a", "aac", "-b:a", "192k"], sub_inputs, sub_opts)
         if proc.returncode != 0:
             raise FFmpegError(f"failed to concatenate TPU shards: {proc.stderr[-1500:]}")
 

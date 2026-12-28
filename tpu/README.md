@@ -13,7 +13,7 @@ The default `--attention auto` prefers JAX's built-in TPU `flash_attention` (`--
 - At 512×512, 97 frames produce 13 latent frames and 3,328 spatial-temporal tokens per half. Each of the 32 heads sees a combined sequence of 6,656 target and reference tokens. The same kernel handles 1,024 text keys per head.
 - Attention processes 256 queries and 512 keys per tile with FP32 running maxima, denominators and accumulators. The TPU grid parallelizes by batch, head and query tile and streams the key/value tiles through VMEM. Both backends preserve full noncausal attention. Storage for scores stays bounded per tile. Arithmetic still grows quadratically with video sequence length.
 - Length bucketing applies to the 48-layer DiT. Both video halves share one dynamic valid length and one FP32 RoPE grid. Short clips use the minimum `8k+1` VAE length. Extra bucket positions are excluded from attention and removed before the noncausal decoder. The two Euler steps update only the target and reuse the clean reference.
-- The loader memory-maps safetensors, stacks and transposes QKV/KV/FFN layers across CPU threads in cache-friendly tiles, and merges the 480 released v1.1 LoRA pairs on the device. Sparse and mixed adapters retain the general merge path. The two fixed prompt K/V sets replace the text projections when they fit in the same storage budget. A new prompt, strength or quantization mode requires reloading the restorer.
+- The loader memory-maps safetensors, stacks and transposes QKV/KV/FFN layers across CPU threads in cache-friendly tiles, and merges the 480 released LTX v1.2/v1.1 LoRA pairs on the device. Sparse and mixed adapters retain the general merge path. The two fixed prompt K/V sets replace the text projections when they fit in the same storage budget. A new prompt, strength or quantization mode requires reloading the restorer.
 - `--quant w8a16` keeps INT8 weights and uses floating point activations. `--quant w8a8` also quantizes activations per token above 16 rows and accumulates into INT32. The feed-forward layer tiles long sequences to bound its expanded activations.
 - The VAE keeps temporal overlap and FP32 blending on the device. Tiling changes available temporal context. Full-frame mode defaults to a 40-frame tile budget, aligned to the causal grid. Set `--vae-tile-frames` to at least 97 for an untiled standard full-frame clip if memory permits.
 - RF-DETR compiles the release ONNX graph with JAX and transfers a detection summary plus packed masks for threshold hits in pages of 128. `--detector-backend ort` uses ONNX Runtime on CPU. BF16 scores and masks can differ near decision thresholds.
@@ -45,26 +45,26 @@ Open **`tpu/colab_tpu_v6e.ipynb`** in Google Colab (Runtime -> Change runtime ty
 # 1. Install lightweight non-PyTorch dependencies (Colab TPU already includes jax[tpu])
 pip install -r tpu/requirements-tpu.txt
 
-# 2. Check TPU device, HBM, FFmpeg, and XLA cache
-python -m tpu check --model kiyo-ltx-v1.1
+# 2. Check TPU device, HBM, FFmpeg, and weights (defaults to kiyo-ltx-v1.2 + detector v2)
+python -m tpu check --model kiyo-ltx-v1.2
 
 # 3. Download weights in parallel (supports HF_ENDPOINT / optional HF_TOKEN) while precompiling XLA cache on TPU
-python -m tpu download-weights ./weights/ltx-v1.1 --model kiyo-ltx-v1.1 --xla-cache ./xla_cache
+python -m tpu download-weights ./weights/ltx-v1.2 --model kiyo-ltx-v1.2 --xla-cache ./xla_cache
 
 # 4. Benchmark compiled steady-state throughput on your TPU (use --quant both to compare w8a16 vs w8a8)
-python -m tpu benchmark --model kiyo-ltx-v1.1 --weights ./weights/ltx-v1.1 --xla-cache ./xla_cache --quant both --frames 97
+python -m tpu benchmark --model kiyo-ltx-v1.2 --weights ./weights/ltx-v1.2 --xla-cache ./xla_cache --quant both --frames 97
 
 # 5. Restore a 15-second test section first
 python -m tpu restore input.mp4 -o test_out.mp4 \
-    --model kiyo-ltx-v1.1 \
-    --weights ./weights/ltx-v1.1 \
+    --model kiyo-ltx-v1.2 \
+    --weights ./weights/ltx-v1.2 \
     --xla-cache ./xla_cache \
     --start 0:30 --duration 15
 
 # 6. Full video restore (route all mosaics to LTX + preserve MKV subtitles)
 python -m tpu restore input.mkv -o restored.mkv \
-    --model kiyo-ltx-v1.1 \
-    --weights ./weights/ltx-v1.1 \
+    --model kiyo-ltx-v1.2 \
+    --weights ./weights/ltx-v1.2 \
     --xla-cache ./xla_cache \
     --ltx-min-size 0 \
     --quant w8a8

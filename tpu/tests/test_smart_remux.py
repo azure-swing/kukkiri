@@ -588,3 +588,140 @@ def test_fast_scan_mosaics_async_dispatcher(tmp_path: Path) -> None:
     assert len(res.dirty_intervals) >= 1
     assert not (tmp_path / "work" / "scan_shards").exists()
 
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+def test_smart_remux_handles_non_utf8_source_tags(tmp_path: Path) -> None:
+    """Upstream #100: Shift-JIS / non-UTF-8 source tags must not crash PyAV index/extract or concat."""
+    av = pytest.importorskip("av")
+    from tpu.pipeline import _stream_copy_whole
+
+    clean = tmp_path / "clean.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-nostdin", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=25:duration=2",
+            "-f", "lavfi", "-i", "sine=duration=2",
+            "-c:v", "libx264", "-profile:v", "main", "-pix_fmt", "yuv420p",
+            "-g", "25", "-keyint_min", "25", "-sc_threshold", "0", "-bf", "0",
+            "-c:a", "aac",
+            str(clean),
+        ],
+        check=True,
+    )
+    src = tmp_path / "shift_jis_tag.mkv"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-nostdin", "-loglevel", "error",
+            "-i", str(clean), "-c", "copy",
+            "-metadata:s:a:0", "title=QXQXQXQXQXQXQXQXQXQX",
+            str(src),
+        ],
+        check=True,
+    )
+    raw = src.read_bytes()
+    at = raw.index(b"QXQXQXQXQXQXQXQXQXQX") + 8
+    src.write_bytes(raw[:at] + b"\x8f\x8e\x8d" + raw[at + 3 :])
+
+    if int(av.__version__.split(".")[0]) < 19:
+        with pytest.raises(UnicodeDecodeError):
+            av.open(str(src)).close()
+
+    idx = index_gops(src)
+    assert idx.compatible and idx.total_frames == 50
+
+    segs = plan_gop_segments(idx, [(0, 24)])
+    parts = extract_gop_spans(src, idx, segs, tmp_path / "spans")
+    assert len(parts) == len(segs)
+
+    dst_concat = tmp_path / "out_concat.mp4"
+    concat_gop_segments(
+        parts,
+        src,
+        dst_concat,
+        codec_name=idx.codec_name,
+        work_dir=tmp_path / "work_cat",
+        comment="restored with kukkiri 0.19.8-tpu, kiyo-ltx-v1.2, detector v2",
+    )
+    assert dst_concat.is_file() and probe(dst_concat)["nb_frames"] == 50
+
+    dst_copy = tmp_path / "out_copy.mp4"
+    _stream_copy_whole(
+        src,
+        dst_copy,
+        work=tmp_path / "work_copy",
+        subtitles=None,
+        comment="restored with kukkiri 0.19.8-tpu, kiyo-ltx-v1.2, detector v2",
+        ffmpeg="ffmpeg",
+    )
+    assert dst_copy.is_file() and probe(dst_copy)["nb_frames"] == 50
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+def test_smart_remux_handles_repeated_audio_timestamps_and_opus_audio(tmp_path: Path) -> None:
+    """Upstream #92 + Opus-to-MP4 stream copy: repeated audio DTS and non-MP4 audio must still mux cleanly."""
+    av = pytest.importorskip("av")
+    from tpu.pipeline import _stream_copy_whole
+
+    clean = tmp_path / "clean.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-nostdin", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=25:duration=2",
+            "-f", "lavfi", "-i", "sine=duration=2",
+            "-c:v", "libx264", "-profile:v", "main", "-pix_fmt", "yuv420p",
+            "-g", "25", "-keyint_min", "25", "-sc_threshold", "0", "-bf", "0",
+            "-c:a", "aac",
+            str(clean),
+        ],
+        check=True,
+    )
+    dup_mkv = tmp_path / "dup_audio_dts.mkv"
+    with av.open(str(clean)) as i, av.open(str(dup_mkv), "w") as o:
+        vs = o.add_stream_from_template(i.streams.video[0])
+        as_ = o.add_stream_from_template(i.streams.audio[0])
+        n = 0
+        for pkt in i.demux():
+            if pkt.size == 0:
+                continue
+            is_audio = pkt.stream.type == "audio"
+            pkt.stream = as_ if is_audio else vs
+            if is_audio and n == 2:
+                o.mux(pkt)
+                twin = av.Packet(bytes(pkt))
+                twin.pts, twin.dts, twin.time_base, twin.stream = pkt.pts, pkt.dts, pkt.time_base, as_
+                o.mux(twin)
+            else:
+                o.mux(pkt)
+            n += int(is_audio)
+
+    idx = index_gops(dup_mkv)
+    assert idx.compatible
+    segs = plan_gop_segments(idx, [(0, 24)])
+    parts = extract_gop_spans(dup_mkv, idx, segs, tmp_path / "dup_spans")
+    dst_dup = tmp_path / "out_dup.mp4"
+    concat_gop_segments(parts, dup_mkv, dst_dup, codec_name=idx.codec_name, work_dir=tmp_path / "work_dup")
+    streams_dup = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(dst_dup)],
+        capture_output=True, text=True, check=True,
+    ).stdout.split()
+    assert sorted(streams_dup) == ["audio", "video"]
+
+    # Also verify _stream_copy_whole when source has non-MP4 audio (Opus in MKV -> MP4 output)
+    opus_mkv = tmp_path / "opus.mkv"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-nostdin", "-loglevel", "error",
+            "-i", str(clean), "-c:v", "copy", "-c:a", "libopus", "-b:a", "64k",
+            str(opus_mkv),
+        ],
+        check=True,
+    )
+    dst_opus = tmp_path / "out_opus.mp4"
+    _stream_copy_whole(opus_mkv, dst_opus, work=tmp_path / "work_opus", subtitles=None, ffmpeg="ffmpeg")
+    streams_opus = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,codec_name", "-of", "csv=p=0", str(dst_opus)],
+        capture_output=True, text=True, check=True,
+    ).stdout.split()
+    assert any("video" in s for s in streams_opus) and any("aac" in s for s in streams_opus)
+
+
